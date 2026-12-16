@@ -1,10 +1,9 @@
 module github.com/mlekudev/gitea-nostr-auth
 
-go 1.25.3
+go 1.26.12
 
 require (
-	github.com/go-chi/chi/v5 v5.1.0
-	github.com/go-chi/cors v1.2.1
+	github.com/go-chi/chi/v5 v5.5.0
 	gopkg.in/yaml.v3 v3.0.1
 	next.orly.dev v0.0.0
 )

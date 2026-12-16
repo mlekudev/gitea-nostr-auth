@@ -1,9 +1,13 @@
 package handler
 
 import (
+	"errors"
 	"html/template"
 	"log"
 	"net/http"
+	"regexp"
+
+	"github.com/mlekudev/gitea-nostr-auth/internal/oauth2"
 )
 
 const loginPageHTML = `<!DOCTYPE html>
@@ -133,9 +137,9 @@ const loginPageHTML = `<!DOCTYPE html>
         <div id="no-extension" class="no-extension hidden">
             <p>No Nostr extension detected. Please install one of these:</p>
             <ul class="extension-list">
-                <li><a href="https://getalby.com" target="_blank">Alby</a></li>
-                <li><a href="https://github.com/nickytonline/nos2x" target="_blank">nos2x</a></li>
-                <li><a href="https://github.com/nickytonline/flamingo" target="_blank">Flamingo</a></li>
+                <li><a href="https://getalby.com" target="_blank" rel="noopener noreferrer">Alby</a></li>
+                <li><a href="https://github.com/nickytonline/nos2x" target="_blank" rel="noopener noreferrer">nos2x</a></li>
+                <li><a href="https://github.com/nickytonline/flamingo" target="_blank" rel="noopener noreferrer">Flamingo</a></li>
             </ul>
         </div>
 
@@ -148,6 +152,7 @@ const loginPageHTML = `<!DOCTYPE html>
     <script>
         const challenge = "{{.Challenge}}";
         const verifyURL = "{{.VerifyURL}}";
+        const authURL = "{{.AuthURL}}";
 
         const loginBtn = document.getElementById('login-btn');
         const statusDiv = document.getElementById('status');
@@ -194,8 +199,8 @@ const loginPageHTML = `<!DOCTYPE html>
                     kind: 27235,
                     created_at: Math.floor(Date.now() / 1000),
                     tags: [
-                        ['u', window.location.href],
-                        ['method', 'GET'],
+                        ['u', authURL],
+                        ['method', 'POST'],
                         ['challenge', challenge]
                     ],
                     content: ''
@@ -208,6 +213,7 @@ const loginPageHTML = `<!DOCTYPE html>
                 // Submit to server
                 const response = await fetch(verifyURL, {
                     method: 'POST',
+                    credentials: 'same-origin',
                     headers: {
                         'Content-Type': 'application/json'
                     },
@@ -238,14 +244,23 @@ const loginPageHTML = `<!DOCTYPE html>
 </body>
 </html>`
 
-func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
-	// Extract OAuth2 parameters
-	clientID := r.URL.Query().Get("client_id")
-	redirectURI := r.URL.Query().Get("redirect_uri")
-	state := r.URL.Query().Get("state")
-	responseType := r.URL.Query().Get("response_type")
+var (
+	loginTmpl = template.Must(template.New("login").Parse(loginPageHTML))
+	// pkcePattern is the base64url alphabet and length range RFC 7636 allows.
+	pkcePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43,128}$`)
+)
 
-	// Validate required parameters
+func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+
+	clientID := q.Get("client_id")
+	redirectURI := q.Get("redirect_uri")
+	state := q.Get("state")
+	responseType := q.Get("response_type")
+	nonce := q.Get("nonce")
+	codeChallenge := q.Get("code_challenge")
+	codeChallengeMethod := q.Get("code_challenge_method")
+
 	if clientID == "" {
 		http.Error(w, "missing client_id", http.StatusBadRequest)
 		return
@@ -258,25 +273,45 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported response_type, must be 'code'", http.StatusBadRequest)
 		return
 	}
-
-	// Validate client and redirect URI
 	if !h.cfg.ValidateRedirectURI(clientID, redirectURI) {
 		http.Error(w, "invalid client_id or redirect_uri", http.StatusBadRequest)
 		return
 	}
 
-	// Create challenge
-	challenge, err := h.store.CreateChallenge(clientID, state, redirectURI, h.cfg.Nostr.ChallengeTTL)
-	if err != nil {
-		log.Printf("failed to create challenge: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+	// PKCE, when requested, must be S256. Plain verifiers leak through the
+	// authorization request and offer no protection.
+	if codeChallenge != "" {
+		if codeChallengeMethod != "S256" {
+			http.Error(w, "unsupported code_challenge_method, must be S256", http.StatusBadRequest)
+			return
+		}
+		if !pkcePattern.MatchString(codeChallenge) {
+			http.Error(w, "malformed code_challenge", http.StatusBadRequest)
+			return
+		}
+	} else if codeChallengeMethod != "" {
+		http.Error(w, "code_challenge_method without code_challenge", http.StatusBadRequest)
+		return
+	}
+	if len(nonce) > 256 {
+		http.Error(w, "nonce too long", http.StatusBadRequest)
 		return
 	}
 
-	// Render login page
-	tmpl, err := template.New("login").Parse(loginPageHTML)
+	challenge, err := h.store.CreateChallenge(oauth2.ChallengeRequest{
+		ClientID:            clientID,
+		State:               state,
+		RedirectURI:         redirectURI,
+		Nonce:               nonce,
+		CodeChallenge:       codeChallenge,
+		CodeChallengeMethod: codeChallengeMethod,
+	}, h.cfg.Nostr.ChallengeTTL)
 	if err != nil {
-		log.Printf("failed to parse template: %v", err)
+		if errors.Is(err, oauth2.ErrCapacity) {
+			http.Error(w, "too many pending logins, retry later", http.StatusServiceUnavailable)
+			return
+		}
+		log.Printf("failed to create challenge: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -284,13 +319,16 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 	data := struct {
 		Challenge string
 		VerifyURL string
+		AuthURL   string
 	}{
 		Challenge: challenge.Nonce,
 		VerifyURL: h.cfg.Server.BaseURL + "/verify",
+		AuthURL:   h.cfg.Server.BaseURL + "/authorize",
 	}
 
+	noStore(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := tmpl.Execute(w, data); err != nil {
+	if err := loginTmpl.Execute(w, data); err != nil {
 		log.Printf("failed to execute template: %v", err)
 	}
 }

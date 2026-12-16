@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -10,16 +12,28 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const (
+	// MinClientSecretLen is the shortest client secret the server will start with.
+	MinClientSecretLen = 16
+	// DefaultChallengeTTL is how long a login challenge stays valid.
+	DefaultChallengeTTL = 60 * time.Second
+	// DefaultMaxUserRelays caps how many relays are taken from a user's NIP-65 list.
+	DefaultMaxUserRelays = 10
+)
+
 type Config struct {
-	Server  ServerConfig  `yaml:"server"`
-	OAuth2  OAuth2Config  `yaml:"oauth2"`
-	Nostr   NostrConfig   `yaml:"nostr"`
+	Server ServerConfig `yaml:"server"`
+	OAuth2 OAuth2Config `yaml:"oauth2"`
+	Nostr  NostrConfig  `yaml:"nostr"`
 }
 
 type ServerConfig struct {
 	Port    int    `yaml:"port"`
 	Host    string `yaml:"host"`
 	BaseURL string `yaml:"base_url"`
+	// TrustedProxies are CIDR ranges whose X-Forwarded-For header is honoured.
+	// Empty means RemoteAddr is used and the header is ignored.
+	TrustedProxies []string `yaml:"trusted_proxies"`
 }
 
 func (s ServerConfig) Address() string {
@@ -47,6 +61,11 @@ type ClientConfig struct {
 type NostrConfig struct {
 	ChallengeTTL   time.Duration `yaml:"challenge_ttl"`
 	FallbackRelays []string      `yaml:"fallback_relays"`
+	// AllowPrivateRelays permits loopback, private and link-local relay hosts.
+	// It exists for local development and must never be enabled in production.
+	AllowPrivateRelays bool `yaml:"allow_private_relays"`
+	// MaxUserRelays caps how many relays are taken from a user's NIP-65 list.
+	MaxUserRelays int `yaml:"max_user_relays"`
 }
 
 func Load(path string) (*Config, error) {
@@ -56,7 +75,9 @@ func Load(path string) (*Config, error) {
 	}
 
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
 
@@ -69,10 +90,15 @@ func FromEnv() *Config {
 
 	// Server config
 	if port := os.Getenv("PORT"); port != "" {
-		cfg.Server.Port, _ = strconv.Atoi(port)
+		if p, err := strconv.Atoi(port); err == nil {
+			cfg.Server.Port = p
+		}
 	}
 	cfg.Server.Host = os.Getenv("HOST")
 	cfg.Server.BaseURL = os.Getenv("BASE_URL")
+	if proxies := os.Getenv("TRUSTED_PROXIES"); proxies != "" {
+		cfg.Server.TrustedProxies = splitTrim(proxies)
+	}
 
 	// OAuth2 client config (single client from env)
 	clientID := os.Getenv("OAUTH2_CLIENT_ID")
@@ -83,20 +109,38 @@ func FromEnv() *Config {
 		cfg.OAuth2.Clients = []ClientConfig{{
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
-			RedirectURIs: strings.Split(redirectURIs, ","),
+			RedirectURIs: splitTrim(redirectURIs),
 		}}
 	}
 
 	// Nostr config
 	if ttl := os.Getenv("NOSTR_CHALLENGE_TTL"); ttl != "" {
-		cfg.Nostr.ChallengeTTL, _ = time.ParseDuration(ttl)
+		if d, err := time.ParseDuration(ttl); err == nil {
+			cfg.Nostr.ChallengeTTL = d
+		}
 	}
 	if relays := os.Getenv("NOSTR_FALLBACK_RELAYS"); relays != "" {
-		cfg.Nostr.FallbackRelays = strings.Split(relays, ",")
+		cfg.Nostr.FallbackRelays = splitTrim(relays)
+	}
+	cfg.Nostr.AllowPrivateRelays = os.Getenv("NOSTR_ALLOW_PRIVATE_RELAYS") == "true"
+	if n := os.Getenv("NOSTR_MAX_USER_RELAYS"); n != "" {
+		if v, err := strconv.Atoi(n); err == nil {
+			cfg.Nostr.MaxUserRelays = v
+		}
 	}
 
 	cfg.setDefaults()
 	return cfg
+}
+
+func splitTrim(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // DefaultFallbackRelays are well-known relays that aggregate profile data
@@ -116,11 +160,148 @@ func (c *Config) setDefaults() {
 		c.Server.BaseURL = fmt.Sprintf("http://localhost:%d", c.Server.Port)
 	}
 	if c.Nostr.ChallengeTTL == 0 {
-		c.Nostr.ChallengeTTL = 60 * time.Second
+		c.Nostr.ChallengeTTL = DefaultChallengeTTL
 	}
 	if len(c.Nostr.FallbackRelays) == 0 {
 		c.Nostr.FallbackRelays = DefaultFallbackRelays
 	}
+	if c.Nostr.MaxUserRelays <= 0 {
+		c.Nostr.MaxUserRelays = DefaultMaxUserRelays
+	}
+}
+
+// Validate refuses to start with a configuration that would be insecure or
+// unusable. It is checked once at startup so that no request can arrive against
+// an empty secret, a plaintext issuer or an unknown field.
+func (c *Config) Validate() error {
+	explicitBaseURL := c.Server.BaseURL != ""
+	c.setDefaults()
+	if !explicitBaseURL {
+		return fmt.Errorf("server.base_url is required")
+	}
+
+	base, err := url.Parse(c.Server.BaseURL)
+	if err != nil {
+		return fmt.Errorf("server.base_url is not a URL: %w", err)
+	}
+	if base.Host == "" {
+		return fmt.Errorf("server.base_url must be absolute, got %q", c.Server.BaseURL)
+	}
+	if base.Scheme != "https" && !isLoopbackHost(base.Hostname()) {
+		return fmt.Errorf("server.base_url must use https outside localhost, got %q", c.Server.BaseURL)
+	}
+	if base.Path != "" && base.Path != "/" {
+		return fmt.Errorf("server.base_url must not carry a path, got %q", c.Server.BaseURL)
+	}
+	if len(c.OAuth2.Clients) == 0 {
+		return fmt.Errorf("oauth2.clients is empty")
+	}
+	seen := map[string]bool{}
+	for i, cl := range c.OAuth2.Clients {
+		if cl.ClientID == "" {
+			return fmt.Errorf("oauth2.clients[%d].client_id is empty", i)
+		}
+		if seen[cl.ClientID] {
+			return fmt.Errorf("oauth2.clients[%d].client_id %q is duplicated", i, cl.ClientID)
+		}
+		seen[cl.ClientID] = true
+		if len(cl.ClientSecret) < MinClientSecretLen {
+			return fmt.Errorf(
+				"oauth2.clients[%d].client_secret is empty or shorter than %d bytes; "+
+					"generate one with: openssl rand -hex 32", i, MinClientSecretLen,
+			)
+		}
+		if len(cl.RedirectURIs) == 0 {
+			return fmt.Errorf("oauth2.clients[%d].redirect_uris is empty", i)
+		}
+		for _, ru := range cl.RedirectURIs {
+			u, err := url.Parse(ru)
+			if err != nil {
+				return fmt.Errorf("oauth2.clients[%d].redirect_uris: %w", i, err)
+			}
+			if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+				return fmt.Errorf("oauth2.clients[%d] redirect_uri %q must be https", i, ru)
+			}
+			if u.Host == "" || u.Fragment != "" {
+				return fmt.Errorf("oauth2.clients[%d] redirect_uri %q is malformed", i, ru)
+			}
+		}
+	}
+	if c.Nostr.ChallengeTTL < 10*time.Second || c.Nostr.ChallengeTTL > 5*time.Minute {
+		return fmt.Errorf("nostr.challenge_ttl must be between 10s and 5m, got %s", c.Nostr.ChallengeTTL)
+	}
+	if len(c.Nostr.FallbackRelays) == 0 {
+		return fmt.Errorf("nostr.fallback_relays is empty")
+	}
+	for _, r := range c.Nostr.FallbackRelays {
+		if err := ValidateRelayURL(r, c.Nostr.AllowPrivateRelays); err != nil {
+			return fmt.Errorf("nostr.fallback_relays: %w", err)
+		}
+	}
+	if c.Nostr.MaxUserRelays < 1 || c.Nostr.MaxUserRelays > 50 {
+		return fmt.Errorf("nostr.max_user_relays must be between 1 and 50")
+	}
+	if _, err := c.TrustedProxyNets(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// TrustedProxyNets parses server.trusted_proxies.
+func (c *Config) TrustedProxyNets() ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, s := range c.Server.TrustedProxies {
+		_, n, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, fmt.Errorf("server.trusted_proxies: %q is not a CIDR", s)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidateRelayURL checks a relay address for shape only: scheme, host, port and
+// absence of userinfo. Address resolution and non-public range checks happen at
+// connect time, in the nostr package, so that a DNS outage cannot stop startup.
+func ValidateRelayURL(raw string, allowPrivate bool) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fmt.Errorf("empty relay URL")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return fmt.Errorf("relay %q: %w", raw, err)
+	}
+	switch u.Scheme {
+	case "wss":
+	case "ws":
+		if !allowPrivate {
+			return fmt.Errorf("relay %q: ws is only allowed with allow_private_relays", raw)
+		}
+	default:
+		return fmt.Errorf("relay %q: scheme must be wss or ws", raw)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("relay %q: missing host", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("relay %q: userinfo is not allowed", raw)
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("relay %q: bad port", raw)
+		}
+	}
+	return nil
 }
 
 func (c *Config) GetClient(clientID string) *ClientConfig {

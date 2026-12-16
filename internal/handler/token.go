@@ -1,54 +1,58 @@
 package handler
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/mlekudev/gitea-nostr-auth/internal/config"
 	"github.com/mlekudev/gitea-nostr-auth/internal/nostr"
 )
 
-type TokenRequest struct {
-	GrantType    string `json:"grant_type"`
-	Code         string `json:"code"`
-	RedirectURI  string `json:"redirect_uri"`
-	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret"`
-}
-
 type TokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int    `json:"expires_in"`
-	IDToken      string `json:"id_token,omitempty"`
-	Error        string `json:"error,omitempty"`
-	ErrorDesc    string `json:"error_description,omitempty"`
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int    `json:"expires_in"`
+	IDToken     string `json:"id_token,omitempty"`
+	Error       string `json:"error,omitempty"`
+	ErrorDesc   string `json:"error_description,omitempty"`
 }
 
 func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	noStore(w)
 
-	// Parse form data
-	if err := r.ParseForm(); err != nil {
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "invalid_request",
-			ErrorDesc: "failed to parse form",
-		})
+	// RFC 6749 requires the token request parameters in the body. Accepting them
+	// in the query string puts client secrets and codes into proxy and browser
+	// history.
+	if r.URL.RawQuery != "" {
+		writeTokenError(w, http.StatusBadRequest, "invalid_request", "token parameters must not be sent in the query string")
 		return
 	}
 
-	// Extract credentials (support both Basic auth and form params)
+	if err := r.ParseForm(); err != nil {
+		var tooLarge *http.MaxBytesError
+		status := http.StatusBadRequest
+		if errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeTokenError(w, status, "invalid_request", "failed to parse form")
+		return
+	}
+
 	clientID, clientSecret := extractClientCredentials(r)
 
 	grantType := r.FormValue("grant_type")
 	code := r.FormValue("code")
 	redirectURI := r.FormValue("redirect_uri")
 
-	// Override client credentials from form if provided
 	if formClientID := r.FormValue("client_id"); formClientID != "" {
 		clientID = formClientID
 	}
@@ -56,126 +60,114 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		clientSecret = formClientSecret
 	}
 
-	// Validate grant type
 	if grantType != "authorization_code" {
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "unsupported_grant_type",
-			ErrorDesc: "only authorization_code is supported",
-		})
+		writeTokenError(w, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code is supported")
 		return
 	}
 
-	// Validate client
 	client := h.cfg.GetClient(clientID)
 	if client == nil {
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "invalid_client",
-			ErrorDesc: "unknown client_id",
-		})
+		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "unknown client_id")
 		return
 	}
 
-	// Verify client secret
+	// A client configured without a secret must never authenticate. Comparing two
+	// empty strings is a successful constant-time compare, so this is checked
+	// explicitly.
+	if len(client.ClientSecret) < config.MinClientSecretLen || clientSecret == "" {
+		log.Printf("client %q has no usable secret; refusing token request", clientID)
+		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "client is not configured with a secret")
+		return
+	}
 	if subtle.ConstantTimeCompare([]byte(client.ClientSecret), []byte(clientSecret)) != 1 {
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "invalid_client",
-			ErrorDesc: "invalid client_secret",
-		})
+		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "invalid client_secret")
 		return
 	}
 
-	// Look up authorization code
-	authCode, err := h.store.GetAuthCode(code)
+	// Take the code: lookup and removal happen under one lock, so a code can only
+	// be redeemed once.
+	authCode, err := h.store.TakeAuthCode(code)
 	if err != nil || authCode == nil {
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "invalid_grant",
-			ErrorDesc: "invalid or expired authorization code",
-		})
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", "invalid or expired authorization code")
 		return
 	}
 
-	// Verify code belongs to this client
 	if authCode.ClientID != clientID {
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "invalid_grant",
-			ErrorDesc: "code was not issued to this client",
-		})
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", "code was not issued to this client")
 		return
 	}
 
-	// Verify redirect URI matches
 	if authCode.RedirectURI != redirectURI {
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "invalid_grant",
-			ErrorDesc: "redirect_uri mismatch",
-		})
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri mismatch")
 		return
 	}
 
-	// Delete auth code (single use)
-	h.store.DeleteAuthCode(code)
+	if authCode.CodeChallenge != "" {
+		verifier := r.FormValue("code_verifier")
+		if !pkcePattern.MatchString(verifier) {
+			writeTokenError(w, http.StatusBadRequest, "invalid_grant", "code_verifier missing or malformed")
+			return
+		}
+		sum := sha256.Sum256([]byte(verifier))
+		computed := base64.RawURLEncoding.EncodeToString(sum[:])
+		if subtle.ConstantTimeCompare([]byte(computed), []byte(authCode.CodeChallenge)) != 1 {
+			writeTokenError(w, http.StatusBadRequest, "invalid_grant", "code_verifier does not match")
+			return
+		}
+	}
 
-	// Create access token
 	accessToken, err := h.store.CreateAccessToken(authCode.Pubkey, clientID)
 	if err != nil {
 		log.Printf("failed to create access token: %v", err)
-		json.NewEncoder(w).Encode(TokenResponse{
-			Error:     "server_error",
-			ErrorDesc: "failed to create token",
-		})
+		writeTokenError(w, http.StatusInternalServerError, "server_error", "failed to create token")
 		return
 	}
 
-	// Generate ID token (simple JWT-like structure for OIDC compatibility)
-	idToken := generateIDToken(h.cfg.Server.BaseURL, clientID, authCode.Pubkey)
-
-	expiresIn := int(time.Until(accessToken.ExpiresAt).Seconds())
+	username := nostr.UsernameFromPubkey(authCode.Pubkey)
+	idToken, err := h.signer.IDToken(
+		h.cfg.Server.BaseURL,
+		clientID,
+		authCode.Pubkey,
+		username,
+		authCode.Nonce,
+		authCode.CreatedAt,
+		time.Hour,
+	)
+	if err != nil {
+		log.Printf("failed to sign id token: %v", err)
+		writeTokenError(w, http.StatusInternalServerError, "server_error", "failed to sign id token")
+		return
+	}
 
 	json.NewEncoder(w).Encode(TokenResponse{
 		AccessToken: accessToken.Token,
 		TokenType:   "Bearer",
-		ExpiresIn:   expiresIn,
+		ExpiresIn:   int(time.Until(accessToken.ExpiresAt).Seconds()),
 		IDToken:     idToken,
 	})
 }
 
+func writeTokenError(w http.ResponseWriter, status int, code, desc string) {
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(TokenResponse{Error: code, ErrorDesc: desc})
+}
+
 func extractClientCredentials(r *http.Request) (clientID, clientSecret string) {
-	// Try Basic auth header first
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Basic ") {
 		decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(authHeader, "Basic "))
 		if err == nil {
+			// RFC 6749 section 2.3.1: both halves are form-encoded.
 			parts := strings.SplitN(string(decoded), ":", 2)
 			if len(parts) == 2 {
+				id, errID := url.QueryUnescape(parts[0])
+				sec, errSec := url.QueryUnescape(parts[1])
+				if errID == nil && errSec == nil {
+					return id, sec
+				}
 				return parts[0], parts[1]
 			}
 		}
 	}
 	return "", ""
-}
-
-// generateIDToken creates a simple ID token
-// In production, this should be a properly signed JWT
-func generateIDToken(issuer, audience, subject string) string {
-	// Create a simple base64-encoded JSON token
-	// In production, use proper JWT signing
-	header := `{"alg":"none","typ":"JWT"}`
-
-	now := time.Now()
-	payload := map[string]interface{}{
-		"iss": issuer,
-		"sub": subject,
-		"aud": audience,
-		"iat": now.Unix(),
-		"exp": now.Add(time.Hour).Unix(),
-		"preferred_username": nostr.PubkeyToNpub(subject),
-	}
-
-	payloadBytes, _ := json.Marshal(payload)
-
-	headerB64 := base64.RawURLEncoding.EncodeToString([]byte(header))
-	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadBytes)
-
-	// Unsigned token (alg: none)
-	return headerB64 + "." + payloadB64 + "."
 }

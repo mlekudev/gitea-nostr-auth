@@ -21,22 +21,10 @@ type ProfileMetadata struct {
 	Lud16       string `json:"lud16,omitempty"`
 }
 
-// GetUsername returns the best username from profile metadata
+// GetUsername returns the account name. It is derived from the pubkey only:
+// profile text is attacker-chosen and must never decide an account name.
 func (p *ProfileMetadata) GetUsername() string {
-	// Prefer NIP-05 identifier (without domain for uniqueness)
-	if p.Nip05 != "" {
-		return p.Nip05
-	}
-	// Then name
-	if p.Name != "" {
-		return p.Name
-	}
-	// Then display_name
-	if p.DisplayName != "" {
-		return p.DisplayName
-	}
-	// Fallback to truncated npub
-	return GenerateUsername(p.Pubkey)
+	return UsernameFromPubkey(p.Pubkey)
 }
 
 // GetDisplayName returns the best display name

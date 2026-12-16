@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/mlekudev/gitea-nostr-auth/internal/config"
 	"github.com/mlekudev/gitea-nostr-auth/internal/handler"
@@ -26,16 +32,57 @@ func main() {
 		}
 	}
 
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
+	proxies, err := cfg.TrustedProxyNets()
+	if err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
+
 	store := oauth2.NewMemoryStore()
-	fetcher := nostr.NewFetcher(cfg.Nostr.FallbackRelays)
-	router := handler.NewRouter(cfg, store, fetcher)
+	fetcher, err := nostr.NewFetcher(
+		cfg.Nostr.FallbackRelays,
+		cfg.Nostr.AllowPrivateRelays,
+		cfg.Nostr.MaxUserRelays,
+	)
+	if err != nil {
+		log.Fatalf("invalid relay configuration: %v", err)
+	}
+	signer, err := oauth2.NewSigner()
+	if err != nil {
+		log.Fatalf("failed to create id_token signer: %v", err)
+	}
 
-	addr := cfg.Server.Address()
-	log.Printf("Starting nostr-oauth2-server on %s", addr)
+	router := handler.NewRouter(cfg, store, fetcher, signer, proxies)
+
+	srv := &http.Server{
+		Addr:              cfg.Server.Address(),
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stop
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	log.Printf("Starting nostr-oauth2-server on %s", srv.Addr)
 	log.Printf("Base URL: %s", cfg.Server.BaseURL)
-	log.Printf("Fallback relays: %v", cfg.Nostr.FallbackRelays)
+	log.Printf("Fallback relays: %s", strings.Join(cfg.Nostr.FallbackRelays, ", "))
+	if cfg.Nostr.AllowPrivateRelays {
+		log.Printf("WARNING: nostr.allow_private_relays is enabled; relay hosts are not restricted to public addresses")
+	}
 
-	if err := http.ListenAndServe(addr, router); err != nil {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
 }

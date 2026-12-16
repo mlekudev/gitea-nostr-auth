@@ -3,29 +3,63 @@ package oauth2
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"sync"
 	"time"
 )
 
+const (
+	// MaxChallenges bounds outstanding login challenges so that an unauthenticated
+	// client cannot grow the map without limit.
+	MaxChallenges = 10000
+	// MaxAuthCodes bounds outstanding authorization codes.
+	MaxAuthCodes = 10000
+	// MaxAccessTokens bounds live access tokens.
+	MaxAccessTokens = 100000
+	// AuthCodeTTL is how long a code can be redeemed.
+	AuthCodeTTL = 10 * time.Minute
+	// AccessTokenTTL is how long an access token is valid.
+	AccessTokenTTL = 24 * time.Hour
+)
+
+// ErrCapacity is returned when a store map is full.
+var ErrCapacity = errors.New("store capacity exceeded")
+
 // AuthCode represents an OAuth2 authorization code
 type AuthCode struct {
-	Code        string
-	ClientID    string
-	RedirectURI string
-	Pubkey      string // Nostr public key (hex)
-	State       string
-	CreatedAt   time.Time
-	ExpiresAt   time.Time
+	Code                string
+	ClientID            string
+	RedirectURI         string
+	Pubkey              string // Nostr public key (hex)
+	State               string
+	Nonce               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
+}
+
+// ChallengeRequest is the input for CreateChallenge.
+type ChallengeRequest struct {
+	ClientID            string
+	State               string
+	RedirectURI         string
+	Nonce               string
+	CodeChallenge       string
+	CodeChallengeMethod string
 }
 
 // Challenge represents a Nostr authentication challenge
 type Challenge struct {
-	Nonce     string
-	ClientID  string
-	State     string
-	RedirectURI string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	Nonce               string
+	ClientID            string
+	State               string
+	RedirectURI         string
+	NonceOIDC           string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	CreatedAt           time.Time
+	ExpiresAt           time.Time
 }
 
 // AccessToken represents an issued access token
@@ -37,19 +71,17 @@ type AccessToken struct {
 	ExpiresAt time.Time
 }
 
-// Store interface for OAuth2 data persistence
+// Store is the persistence interface for OAuth2 data.
 type Store interface {
-	// Challenge operations
-	CreateChallenge(clientID, state, redirectURI string, ttl time.Duration) (*Challenge, error)
-	GetChallenge(nonce string) (*Challenge, error)
-	DeleteChallenge(nonce string) error
+	CreateChallenge(req ChallengeRequest, ttl time.Duration) (*Challenge, error)
+	// TakeChallenge returns the challenge and removes it in one step, so that a
+	// nonce can only ever be used once even under concurrent requests.
+	TakeChallenge(nonce string) (*Challenge, error)
 
-	// Auth code operations
-	CreateAuthCode(clientID, redirectURI, pubkey, state string) (*AuthCode, error)
-	GetAuthCode(code string) (*AuthCode, error)
-	DeleteAuthCode(code string) error
+	CreateAuthCode(clientID, redirectURI, pubkey, state, nonce, codeChallenge, codeChallengeMethod string) (*AuthCode, error)
+	// TakeAuthCode returns the code and removes it in one step.
+	TakeAuthCode(code string) (*AuthCode, error)
 
-	// Access token operations
 	CreateAccessToken(pubkey, clientID string) (*AccessToken, error)
 	GetAccessToken(token string) (*AccessToken, error)
 }
@@ -59,7 +91,7 @@ type MemoryStore struct {
 	challenges   map[string]*Challenge
 	authCodes    map[string]*AuthCode
 	accessTokens map[string]*AccessToken
-	mu           sync.RWMutex
+	mu           sync.Mutex
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -74,6 +106,7 @@ func NewMemoryStore() *MemoryStore {
 
 func (s *MemoryStore) cleanup() {
 	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
 	for range ticker.C {
 		s.mu.Lock()
 		now := time.Now()
@@ -97,92 +130,98 @@ func (s *MemoryStore) cleanup() {
 }
 
 func generateToken(length int) (string, error) {
-	bytes := make([]byte, length)
-	if _, err := rand.Read(bytes); err != nil {
+	b := make([]byte, length)
+	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(bytes), nil
+	return hex.EncodeToString(b), nil
 }
 
-func (s *MemoryStore) CreateChallenge(clientID, state, redirectURI string, ttl time.Duration) (*Challenge, error) {
+func (s *MemoryStore) CreateChallenge(req ChallengeRequest, ttl time.Duration) (*Challenge, error) {
 	nonce, err := generateToken(32)
 	if err != nil {
 		return nil, err
 	}
 
+	now := time.Now()
 	challenge := &Challenge{
-		Nonce:       nonce,
-		ClientID:    clientID,
-		State:       state,
-		RedirectURI: redirectURI,
-		CreatedAt:   time.Now(),
-		ExpiresAt:   time.Now().Add(ttl),
+		Nonce:               nonce,
+		ClientID:            req.ClientID,
+		State:               req.State,
+		RedirectURI:         req.RedirectURI,
+		NonceOIDC:           req.Nonce,
+		CodeChallenge:       req.CodeChallenge,
+		CodeChallengeMethod: req.CodeChallengeMethod,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(ttl),
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.challenges) >= MaxChallenges {
+		return nil, ErrCapacity
+	}
 	s.challenges[nonce] = challenge
-	s.mu.Unlock()
-
 	return challenge, nil
 }
 
-func (s *MemoryStore) GetChallenge(nonce string) (*Challenge, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
+func (s *MemoryStore) TakeChallenge(nonce string) (*Challenge, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	challenge, ok := s.challenges[nonce]
-	if !ok || time.Now().After(challenge.ExpiresAt) {
+	if !ok {
+		return nil, nil
+	}
+	delete(s.challenges, nonce)
+	if time.Now().After(challenge.ExpiresAt) {
 		return nil, nil
 	}
 	return challenge, nil
 }
 
-func (s *MemoryStore) DeleteChallenge(nonce string) error {
-	s.mu.Lock()
-	delete(s.challenges, nonce)
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *MemoryStore) CreateAuthCode(clientID, redirectURI, pubkey, state string) (*AuthCode, error) {
+func (s *MemoryStore) CreateAuthCode(
+	clientID, redirectURI, pubkey, state, nonce, codeChallenge, codeChallengeMethod string,
+) (*AuthCode, error) {
 	code, err := generateToken(32)
 	if err != nil {
 		return nil, err
 	}
 
+	now := time.Now()
 	authCode := &AuthCode{
-		Code:        code,
-		ClientID:    clientID,
-		RedirectURI: redirectURI,
-		Pubkey:      pubkey,
-		State:       state,
-		CreatedAt:   time.Now(),
-		ExpiresAt:   time.Now().Add(10 * time.Minute),
+		Code:                code,
+		ClientID:            clientID,
+		RedirectURI:         redirectURI,
+		Pubkey:              pubkey,
+		State:               state,
+		Nonce:               nonce,
+		CodeChallenge:       codeChallenge,
+		CodeChallengeMethod: codeChallengeMethod,
+		CreatedAt:           now,
+		ExpiresAt:           now.Add(AuthCodeTTL),
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.authCodes) >= MaxAuthCodes {
+		return nil, ErrCapacity
+	}
 	s.authCodes[code] = authCode
-	s.mu.Unlock()
-
 	return authCode, nil
 }
 
-func (s *MemoryStore) GetAuthCode(code string) (*AuthCode, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
+func (s *MemoryStore) TakeAuthCode(code string) (*AuthCode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	authCode, ok := s.authCodes[code]
-	if !ok || time.Now().After(authCode.ExpiresAt) {
+	if !ok {
+		return nil, nil
+	}
+	delete(s.authCodes, code)
+	if time.Now().After(authCode.ExpiresAt) {
 		return nil, nil
 	}
 	return authCode, nil
-}
-
-func (s *MemoryStore) DeleteAuthCode(code string) error {
-	s.mu.Lock()
-	delete(s.authCodes, code)
-	s.mu.Unlock()
-	return nil
 }
 
 func (s *MemoryStore) CreateAccessToken(pubkey, clientID string) (*AccessToken, error) {
@@ -191,27 +230,33 @@ func (s *MemoryStore) CreateAccessToken(pubkey, clientID string) (*AccessToken, 
 		return nil, err
 	}
 
+	now := time.Now()
 	accessToken := &AccessToken{
 		Token:     token,
 		Pubkey:    pubkey,
 		ClientID:  clientID,
-		CreatedAt: time.Now(),
-		ExpiresAt: time.Now().Add(24 * time.Hour),
+		CreatedAt: now,
+		ExpiresAt: now.Add(AccessTokenTTL),
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.accessTokens) >= MaxAccessTokens {
+		return nil, ErrCapacity
+	}
 	s.accessTokens[token] = accessToken
-	s.mu.Unlock()
-
 	return accessToken, nil
 }
 
 func (s *MemoryStore) GetAccessToken(token string) (*AccessToken, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	accessToken, ok := s.accessTokens[token]
-	if !ok || time.Now().After(accessToken.ExpiresAt) {
+	if !ok {
+		return nil, nil
+	}
+	if time.Now().After(accessToken.ExpiresAt) {
+		delete(s.accessTokens, token)
 		return nil, nil
 	}
 	return accessToken, nil

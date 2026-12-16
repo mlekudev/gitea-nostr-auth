@@ -1,33 +1,47 @@
 # Nostr OAuth2 Server Configuration
+#
+# The server refuses to start if a client has no secret, if base_url is not
+# https (outside localhost), or if any relay URL is not a wss:// address.
 
 server:
   # Port to listen on
   port: 8080
   # Host to bind to (empty or 0.0.0.0 for all interfaces)
   host: ""
-  # Public base URL (used for generating redirect URLs)
+  # Public base URL, used as the OIDC issuer and in the login page.
+  # Must be https and must not carry a path.
   base_url: "http://localhost:8080"
+  # Only these CIDRs may set X-Forwarded-For. Leave empty to ignore the header.
+  trusted_proxies: []
+  # trusted_proxies:
+  #   - "127.0.0.1/32"
+  #   - "::1/128"
 
 oauth2:
   clients:
     # Gitea client configuration
     - client_id: "gitea"
-      # Generate a secure secret: openssl rand -hex 32
-      client_secret: "change-me-to-a-secure-secret"
+      # Required. Generate: openssl rand -hex 32
+      client_secret: ""
       redirect_uris:
         - "http://localhost:3000/user/oauth2/nostr/callback"
         # Add your production Gitea URL here
         # - "https://gitea.example.com/user/oauth2/nostr/callback"
 
 nostr:
-  # How long a challenge is valid
+  # How long a login challenge is valid (10s to 5m)
   challenge_ttl: 60s
-  # Fallback relays for fetching relay lists and profiles
-  # These are used when looking up NIP-65 relay lists and kind 0 profiles
-  # Leave empty to use defaults: relay.nostr.band, nostr.wine, nos.lol, relay.primal.net, purplepag.es
+  # Fallback relays for fetching relay lists and profiles.
+  # Leave empty to use: relay.nostr.band, nostr.wine, nos.lol, relay.primal.net, purplepag.es
   fallback_relays:
     - "wss://relay.nostr.band/"
     - "wss://nostr.wine/"
     - "wss://nos.lol/"
     - "wss://relay.primal.net/"
     - "wss://purplepag.es/"
+  # Cap on relays taken from a user's NIP-65 list (1-50)
+  max_user_relays: 10
+  # Development only: allow ws:// and relay hosts on loopback, private and
+  # link-local addresses. Never enable this in production; it turns a user's
+  # relay list into an internal network request.
+  allow_private_relays: false

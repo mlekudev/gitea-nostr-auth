@@ -31,10 +31,14 @@ server:
 oauth2:
   clients:
     - client_id: "gitea"
-      client_secret: "your-secure-secret"  # Generate with: openssl rand -hex 32
+      client_secret: "..."  # Required. Generate with: openssl rand -hex 32
       redirect_uris:
         - "https://gitea.example.com/user/oauth2/nostr/callback"
 ```
+
+The server validates its configuration at startup and exits if a client has no
+secret, if `base_url` is not https outside localhost, or if a relay URL is not a
+`wss://` address.
 
 ### 3. Run
 
@@ -78,8 +82,11 @@ ALLOW_ONLY_EXTERNAL_REGISTRATION = true
 
 ```bash
 docker build -t nostr-oauth2-server .
-docker run -p 8080:8080 -v $(pwd)/config.yaml:/app/config.yaml nostr-oauth2-server
+docker run -p 8080:8080 -v $(pwd)/config.yaml:/app/config.yaml:ro nostr-oauth2-server
 ```
+
+The image contains no config and runs as an unprivileged user. Mount a config
+file; the container refuses to start without a usable client secret.
 
 ## How It Works
 
@@ -97,11 +104,17 @@ docker run -p 8080:8080 -v $(pwd)/config.yaml:/app/config.yaml nostr-oauth2-serv
 When Gitea requests user info, the server:
 
 1. **Fetches NIP-65 relay list (kind 10002)** from fallback relays to find user's preferred relays
-2. **Queries user's read relays + fallbacks** for their profile (kind 0)
-3. **Extracts profile data**: name, display_name, picture, NIP-05, website, etc.
-4. **Caches results** for 24 hours to minimize relay queries
+2. **Queries user's read relays + fallbacks** for their profile (kind 0), at most
+   `nostr.max_user_relays` of the user's relays and 32 events per relay
+3. **Extracts profile data**: display name, picture, website, about, NIP-05
+4. **Caches results** for 24 hours; misses are cached for 5 minutes
+5. **Verifies every event**: signature, `id == sha256(fields)`, and author
 
-This ensures profiles are found even if only stored on the user's preferred relays.
+The account name (`preferred_username`) is always derived from the pubkey
+(`npub` plus 16 hex characters), never from profile text, so one user cannot
+claim another user's handle. The `email` claim is a non-routable placeholder at
+`nostr.invalid`; NIP-05 is exposed as a separate unverified `nip05` claim and is
+never asserted as an email address.
 
 ### Fallback Relays
 
@@ -124,10 +137,27 @@ Default relays used for initial queries (configurable):
 
 ## Security
 
-- Challenges are single-use and expire after 60 seconds
-- Event signatures are verified using secp256k1
-- Timestamps must be within a 60-second window
-- HTTPS required in production
+- Challenges are single-use (removed atomically) and expire after
+  `nostr.challenge_ttl` (60s by default)
+- Events must be kind 27235, be signed by the presented pubkey, carry a fresh
+  timestamp, and have `id` equal to the SHA-256 of their own fields
+- Authorization codes are single-use (removed atomically) and carry the OIDC
+  nonce and PKCE S256 challenge
+- `id_token` is signed RS256 and the public key is published at
+  `/.well-known/jwks.json`
+- Client secrets are required (minimum 16 bytes, checked at startup), compared
+  in constant time, and an empty secret is always rejected
+- Client credentials are only accepted over the token endpoint; no CORS is
+  served, because the flow is server to server plus a same-origin login page
+- Relay URLs must be `wss://` and resolve to public addresses; loopback, private
+  and link-local targets are refused unless `nostr.allow_private_relays` is on
+- Request bodies are capped, the HTTP server has read/write/idle timeouts, and
+  each endpoint has a per-IP rate limit
+- Responses carry a strict CSP, `frame-ancestors 'none'`, nosniff, no-referrer
+  and `Cache-Control: no-store`
+- `X-Forwarded-For` is honoured only from `server.trusted_proxies`
+- HTTPS required in production; startup fails if `base_url` is plaintext
+  outside localhost
 
 ## License
 

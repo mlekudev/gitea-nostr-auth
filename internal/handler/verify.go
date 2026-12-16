@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -20,34 +22,46 @@ type VerifyResponse struct {
 
 func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	noStore(w)
 
-	// Read the raw JSON body — event.E.Unmarshal handles hex→binary conversion
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "invalid request body"})
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		}
+		writeVerifyError(w, "invalid request body")
 		return
 	}
 
 	var ev event.E
 	if _, err := ev.Unmarshal(body); err != nil {
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "invalid event JSON"})
+		writeVerifyError(w, "invalid event JSON")
 		return
 	}
 
 	// Verify event kind (NIP-98 HTTP Auth)
 	if ev.Kind != 27235 {
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "invalid event kind, expected 27235"})
+		writeVerifyError(w, "invalid event kind, expected 27235")
 		return
 	}
 
 	// Verify timestamp is within window
 	eventTime := time.Unix(ev.CreatedAt, 0)
 	if time.Since(eventTime) > h.cfg.Nostr.ChallengeTTL {
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "event timestamp too old"})
+		writeVerifyError(w, "event timestamp too old")
 		return
 	}
 	if eventTime.After(time.Now().Add(time.Minute)) {
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "event timestamp in future"})
+		writeVerifyError(w, "event timestamp in future")
+		return
+	}
+
+	// The event ID must be the hash of the event fields. Verify() alone is not
+	// sufficient: it can accept a signature over a stale ID attached to
+	// rewritten fields.
+	if !bytes.Equal(ev.ID, ev.GetIDBytes()) {
+		writeVerifyError(w, "event id does not match fields")
 		return
 	}
 
@@ -55,7 +69,7 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 	ok, err := ev.Verify()
 	if err != nil || !ok {
 		log.Printf("signature verification failed: %v", err)
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "invalid signature"})
+		writeVerifyError(w, "invalid signature")
 		return
 	}
 
@@ -72,41 +86,40 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if challengeNonce == "" {
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "missing challenge tag"})
+		writeVerifyError(w, "missing challenge tag")
 		return
 	}
 
-	// Look up challenge
-	challenge, err := h.store.GetChallenge(challengeNonce)
+	// Take the challenge: lookup and removal happen under one lock, so a nonce
+	// can only produce one authorization code.
+	challenge, err := h.store.TakeChallenge(challengeNonce)
 	if err != nil || challenge == nil {
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "invalid or expired challenge"})
+		writeVerifyError(w, "invalid or expired challenge")
 		return
 	}
-
-	// Delete challenge (single use)
-	h.store.DeleteChallenge(challengeNonce)
 
 	// Convert binary pubkey to hex string for storage
 	pubkeyHex := string(hex.Enc(ev.Pubkey))
 
-	// Create authorization code
 	authCode, err := h.store.CreateAuthCode(
 		challenge.ClientID,
 		challenge.RedirectURI,
 		pubkeyHex,
 		challenge.State,
+		challenge.NonceOIDC,
+		challenge.CodeChallenge,
+		challenge.CodeChallengeMethod,
 	)
 	if err != nil {
 		log.Printf("failed to create auth code: %v", err)
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "internal error"})
+		writeVerifyError(w, "internal error")
 		return
 	}
 
-	// Build redirect URL
 	redirectURL, err := url.Parse(challenge.RedirectURI)
 	if err != nil {
 		log.Printf("invalid redirect URI: %v", err)
-		json.NewEncoder(w).Encode(VerifyResponse{Error: "internal error"})
+		writeVerifyError(w, "internal error")
 		return
 	}
 
@@ -121,4 +134,8 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		Success:     true,
 		RedirectURL: redirectURL.String(),
 	})
+}
+
+func writeVerifyError(w http.ResponseWriter, msg string) {
+	json.NewEncoder(w).Encode(VerifyResponse{Error: msg})
 }

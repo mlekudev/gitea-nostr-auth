@@ -1,37 +1,35 @@
 # Build stage
-FROM golang:1.22-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 
-WORKDIR /app
+WORKDIR /src
 
-# Install git for go modules
 RUN apk add --no-cache git
 
-# Copy go mod files
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy source code
 COPY . .
 
-# Build the binary
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o nostr-oauth2-server ./cmd/nostr-oauth2-server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
+    -o /out/nostr-oauth2-server ./cmd/nostr-oauth2-server
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.23
 
-RUN apk --no-cache add ca-certificates
+RUN apk --no-cache add ca-certificates \
+    && addgroup -S app \
+    && adduser -S -G app -H -h /app app
 
 WORKDIR /app
 
-# Copy binary from builder
-COPY --from=builder /app/nostr-oauth2-server .
+COPY --from=builder /out/nostr-oauth2-server /usr/local/bin/nostr-oauth2-server
 
-# Copy default config
-COPY config.example.yaml /app/config.yaml
+# No config is baked in. Mount one:
+#   docker run -v $PWD/config.yaml:/app/config.yaml:ro -p 8080:8080 nostr-oauth2-server
+# The server refuses to start with an empty or short client secret.
+USER app
 
-# Expose port
 EXPOSE 8080
 
-# Run the server
-ENTRYPOINT ["./nostr-oauth2-server"]
+ENTRYPOINT ["nostr-oauth2-server"]
 CMD ["-config", "/app/config.yaml"]
