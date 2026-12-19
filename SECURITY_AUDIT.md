@@ -371,3 +371,155 @@ go1.26.12 and were exercised end to end against a running server.
 - TLS termination, secret generation and file permissions remain deployment
   responsibilities; the server now refuses to start in the configurations that
   would make those mistakes silent.
+
+## Second pass (2026-12-19)
+
+Scope: 2631 lines of non-test Go, read in full after the `git.smesh.lol/orly`
+swap and the port/config changes. Method: full read, `go vet`, `go test -race`,
+`govulncheck`, plus live checks for the bind address and for redirect handling in
+the relay client.
+
+**No authentication bypass remains.** The chain holds: the parsed event's fields
+are the same ones hashed for the ID check and the same ones read for kind,
+timestamp, pubkey and the challenge tag; the ID is recomputed and compared before
+the signature is trusted; the challenge is taken atomically after verification;
+the code is bound to client, redirect URI and PKCE; the token is bound to the
+client secret. I could not find a path from an unauthenticated request to a
+credential for a pubkey the attacker does not control.
+
+What is left is availability, one SSRF bypass, and configuration footguns.
+
+### R1 (high, availability) - per-IP limits collapse to one bucket behind a proxy
+
+`clientIP` returns `RemoteAddr` when `server.trusted_proxies` is empty, and the
+shipped example config leaves it empty. Behind any reverse proxy every request
+then carries the proxy's address, so the limits are no longer per client: 30
+requests a minute to `/authorize` from anywhere lock out every user, and 30 to
+`/verify` do the same. A single attacker can deny login service with a trivial
+request rate.
+
+Fix: refuse to start with an empty `trusted_proxies` unless `server.host` is a
+loopback address, or add a second global limiter with a much larger budget, or
+key the limiter on `X-Forwarded-For` only when the peer is trusted (which is what
+happens) and document that the setting is mandatory behind a proxy.
+
+### R2 (medium-high) - DNS rebinding defeats the relay address check
+
+`checkRelayAddress` resolves the host and rejects non-public addresses; the
+WebSocket dial then resolves the same name again. A hostile authoritative DNS,
+which the user controls for their own relay, answers a public address to the
+check and `127.0.0.1` to the dial. Two queries, deterministic order, no resolver
+cache in between. The control is not sound against an attacker who owns the name.
+
+Fix: resolve once and dial the resolved address with the hostname kept for SNI
+and `Host`, which needs a dialer hook in the relay client (orly's `ws` builds its
+own `websocket.Dialer`), or restrict relays to a configured host allowlist.
+
+### R3 (medium) - a loopback base_url still listens on every interface
+
+Verified: a config with `base_url: "http://localhost:18095"` and no `host` starts
+on `0.0.0.0:18095` (`ss` shows `*:18095`). The URL looked like a development
+config, so `Validate` passed, but the listener is reachable from the LAN and the
+internet over plain HTTP, carrying codes and tokens.
+
+Fix: when `base_url` is loopback and `host` is unset, bind loopback.
+
+### R4 (medium, availability) - the limiter map grows with every distinct address
+
+`allow` inserts an entry per unseen key and the janitor runs every five minutes.
+The limit is per key, so an attacker with a routed IPv6 prefix has unlimited
+keys; entries survive until the janitor, so the steady state is five minutes
+times the request rate. A high request rate turns the limiter into the memory
+exhaustion it was meant to prevent.
+
+Fix: cap the map and evict oldest, key IPv6 by /64, or use a fixed-size table.
+
+### R5 (low-medium, availability) - relay flood bypasses the event cap
+
+`queryRelays` increments its per-relay counter only for accepted events, after
+the `continue` that drops forged ones. A malicious relay can therefore stream
+unlimited rejected events for the full ten second timeout, each frame up to the
+relay client's 33 MiB read limit, every one parsed and signature-checked. The
+16-slot semaphore bounds the damage but a sustained flood starves other users'
+profile fetches.
+
+Fix: count every received event toward the cap, and set a lower read limit for
+this use.
+
+### R6 (low, availability) - global challenge cap blocks logins
+
+`MaxChallenges` is global. Filling 10,000 entries makes `/authorize` return 503
+for everyone for up to the challenge TTL. Per-IP limits make it a botnet job, not
+a single-host job, but the cap has no per-client component.
+
+Fix: cap per client address as well as globally.
+
+### R7 (low) - ephemeral signing key against a cached JWKS
+
+The RSA key is generated per process while `/.well-known/jwks.json` is served
+with `max-age=300`. After a restart a cache can hold a `kid` that no longer
+exists, and id_token verification fails until it expires. Two replicas issue
+tokens signed by different keys.
+
+Fix: load the key from a file or config, or set `max-age=0` while keys are
+ephemeral, and document single-replica as a constraint.
+
+### R8 (low) - two hardening switches can be turned into off switches
+
+`server.trusted_proxies` accepts `0.0.0.0/0`, which makes every peer trusted and
+`X-Forwarded-For` fully spoofable. `nostr.allow_private_relays` accepts `true`
+with only a log warning. Neither is rejected.
+
+Fix: reject a proxy list containing a default route, and make
+`allow_private_relays` log at startup and in the discovery document.
+
+### R9 (low, interop) - Basic auth credentials are form-decoded
+
+`extractClientCredentials` runs `url.QueryUnescape` on both halves, so a `+` in a
+configured secret becomes a space if the client sends it raw. RFC 6749 says the
+halves are form-encoded, and Go's own client does encode them, but not every
+client does.
+
+Fix: try the raw value first, then the decoded one.
+
+### R10 (low, spec) - no scope filtering
+
+Scopes are accepted and ignored; `/userinfo` returns `email`, `picture`,
+`website` and `profile` regardless of what was requested. The configured client
+is trusted, so this is a deviation rather than an exposure.
+
+### R11 (design) - bearer tokens have no revocation
+
+Access tokens live 24 hours, in memory, with no revocation endpoint and no
+refresh. A restart invalidates everything; a leaked token is valid until expiry.
+This is a design limit, not a defect, and it should be stated in the README.
+
+### R12 (low, cross-service) - profile URLs are handed to Gitea
+
+`picture` and `website` are validated as http(s) and passed through. Gitea may
+fetch them server-side for avatars, which makes a user able to point Gitea at an
+internal address. This belongs to Gitea's egress policy; the provider cannot tell
+an internal host from a public one without resolving it, and resolving every
+avatar URL would be its own SSRF.
+
+### R13 (low, availability) - unbounded profile and relay caches
+
+Both caches are keyed by pubkey and never evicted except by overwrite. They are
+only populated for authenticated identities, so the cost is one entry per login,
+but there is no ceiling.
+
+### R14 (low) - `/userinfo` logs two lines per request
+
+Rate limited per key, but log volume tracks request volume.
+
+### Checked and not found
+
+- The relay client does not follow HTTP redirects (tested: a 302 to a second
+  listener produced `bad handshake` and no second connection), so a redirect
+  cannot be used to reach a checked-then-unchecked host.
+- No open redirect: the code is delivered only to a configured redirect URI.
+- No CORS headers are served at all.
+- No DOM XSS: the login page interpolates only the nonce and two validated URLs
+  through `html/template`, and writes results with `textContent`.
+- No request smuggling or Host header use; the redirect target comes from config.
+- `go test -race ./...` is clean.
