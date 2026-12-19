@@ -6,7 +6,7 @@ import (
 )
 
 func TestProfileCacheIsBounded(t *testing.T) {
-	f, err := NewFetcher([]string{"wss://nos.lol/"}, false, 10, nil)
+	f, err := NewFetcher([]string{"wss://nos.lol/"}, 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func TestProfileCacheIsBounded(t *testing.T) {
 }
 
 func TestRelayCacheIsBounded(t *testing.T) {
-	f, err := NewFetcher([]string{"wss://nos.lol/"}, false, 10, nil)
+	f, err := NewFetcher([]string{"wss://nos.lol/"}, 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

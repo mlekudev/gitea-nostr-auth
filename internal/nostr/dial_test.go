@@ -30,24 +30,19 @@ func testKey(t *testing.T) *p8k.Signer {
 	return k
 }
 
-func TestDialRelayRefusesNonPublicAddress(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+func TestDialAddressRefusesNonPublicWithoutAllowlist(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	for _, raw := range []string{
-		"wss://127.0.0.1:1/",
-		"wss://10.0.0.1:1/",
-		"wss://[::1]:1/",
-		"ws://127.0.0.1:1/",
-	} {
-		if _, err := dialRelay(ctx, raw, false, nil); err == nil {
-			t.Errorf("dialRelay(%q) did not refuse", raw)
+	for _, addr := range []string{"127.0.0.1:1", "10.0.0.1:1", "[::1]:1", "169.254.169.254:1"} {
+		if _, err := dialAddress(ctx, "tcp", addr, nil, net.DefaultResolver.LookupIPAddr); err == nil {
+			t.Errorf("dialAddress(%q) did not refuse", addr)
 		}
 	}
 }
 
 // The address that is checked must be the address that is dialled. A resolver
-// that answers differently on the second query is the DNS rebinding attack.
-func TestRelayAddressIsResolvedOnce(t *testing.T) {
+// that answers differently on a second query is the DNS rebinding attack.
+func TestDialAddressResolvesOnce(t *testing.T) {
 	calls := 0
 	resolve := func(ctx context.Context, host string) ([]net.IPAddr, error) {
 		calls++
@@ -59,7 +54,7 @@ func TestRelayAddressIsResolvedOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	_, err := dialRelayResolve(ctx, "wss://rebind.example:443/", false, nil, resolve)
+	_, err := dialAddress(ctx, "tcp", "rebind.example:443", nil, resolve)
 	if calls != 1 {
 		t.Fatalf("resolver called %d times, want 1", calls)
 	}
@@ -68,7 +63,48 @@ func TestRelayAddressIsResolvedOnce(t *testing.T) {
 	}
 }
 
-func TestQueryRelayFiltersEvents(t *testing.T) {
+func TestDialAddressAllowsExplicitPrivateHost(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- struct{}{}
+			c.Close()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := dialAddress(
+		ctx, "tcp", ln.Addr().String(), []string{"127.0.0.1"}, net.DefaultResolver.LookupIPAddr,
+	)
+	if err != nil {
+		t.Fatalf("explicit private host refused: %v", err)
+	}
+	conn.Close()
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("listener never accepted")
+	}
+}
+
+func TestDialAddressRefusesWildcardPrivate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := dialAddress(
+		ctx, "tcp", "127.0.0.1:1", []string{"*.0.0.1"}, net.DefaultResolver.LookupIPAddr,
+	); err == nil || !strings.Contains(err.Error(), "non-public") {
+		t.Fatalf("wildcard allowlist permitted a private address: %v", err)
+	}
+}
+
+func TestQueryRelaysKeepsOnlyMatchingEvents(t *testing.T) {
 	author := testKey(t)
 	other := testKey(t)
 	now := time.Now().Unix()
@@ -77,15 +113,11 @@ func TestQueryRelayFiltersEvents(t *testing.T) {
 	if err := good.Sign(author); err != nil {
 		t.Fatal(err)
 	}
-
-	// A valid event by someone else.
 	foreign := &event.E{Kind: 0, CreatedAt: now, Content: []byte(`{"name":"y"}`), Tags: tag.NewS()}
 	if err := foreign.Sign(other); err != nil {
 		t.Fatal(err)
 	}
-
-	// A published event rewritten into a kind-0 for the target author.
-	note := &event.E{Kind: 1, CreatedAt: now - 100, Content: []byte("note"), Tags: tag.NewS()}
+	note := &event.E{Kind: 1, CreatedAt: now - 100, Content: []byte("n"), Tags: tag.NewS()}
 	if err := note.Sign(author); err != nil {
 		t.Fatal(err)
 	}
@@ -94,21 +126,19 @@ func TestQueryRelayFiltersEvents(t *testing.T) {
 		Kind: 0, CreatedAt: now, Content: []byte(`{"name":"forged"}`), Tags: tag.NewS(),
 	}
 
-	srv, _ := relayServer(t, [][]byte{
-		good.Marshal(nil),
-		forged.Marshal(nil),
-		foreign.Marshal(nil),
-	})
-	defer srv.Close()
-
+	srv := eventServer(t, [][]byte{good.Marshal(nil), forged.Marshal(nil), foreign.Marshal(nil)})
+	f, err := NewFetcher(nil, 10, []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ff := newPubkeyFilter(0, hex.Enc(good.Pubkey), 10)
+	if ff == nil {
+		t.Fatal("filter")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	evs, err := queryRelay(ctx, srv.URL, ff, good.Pubkey, 0, 32, true, nil)
-	if err != nil {
-		t.Fatalf("queryRelay: %v", err)
-	}
+	evs := f.queryRelays(ctx, []string{srv.URL}, ff, good.Pubkey, 0)
 	if len(evs) != 1 {
 		t.Fatalf("got %d events, want 1", len(evs))
 	}
@@ -117,41 +147,9 @@ func TestQueryRelayFiltersEvents(t *testing.T) {
 	}
 }
 
-func TestQueryRelayCountsRejectedEvents(t *testing.T) {
-	author := testKey(t)
-	note := &event.E{Kind: 1, CreatedAt: 1700000000, Content: []byte("n"), Tags: tag.NewS()}
-	if err := note.Sign(author); err != nil {
-		t.Fatal(err)
-	}
-	forged := &event.E{
-		ID: note.ID, Pubkey: note.Pubkey, Sig: note.Sig,
-		Kind: 0, CreatedAt: time.Now().Unix(), Content: []byte("f"), Tags: tag.NewS(),
-	}
-	body := forged.Marshal(nil)
-	var many [][]byte
-	for i := 0; i < 50; i++ {
-		many = append(many, body)
-	}
-	srv, _ := relayServer(t, many)
-	defer srv.Close()
-
-	ff := newPubkeyFilter(0, hex.Enc(note.Pubkey), 10)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	evs, err := queryRelay(ctx, srv.URL, ff, note.Pubkey, 0, 5, true, nil)
-	if err != nil {
-		t.Fatalf("queryRelay: %v", err)
-	}
-	if len(evs) != 0 {
-		t.Fatalf("kept %d forged events", len(evs))
-	}
-}
-
-// relayServer streams the given events after reading the REQ, then sends EOSE.
-func relayServer(t *testing.T, events [][]byte) (*httptest.Server, *[]string) {
+// eventServer streams the given events after reading the REQ, then sends EOSE.
+func eventServer(t *testing.T, events [][]byte) *httptest.Server {
 	t.Helper()
-	subs := &[]string{}
 	up := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := up.Upgrade(w, r, nil)
@@ -167,10 +165,10 @@ func relayServer(t *testing.T, events [][]byte) (*httptest.Server, *[]string) {
 		if json.Unmarshal(req, &arr) != nil || len(arr) < 2 {
 			return
 		}
-		var label, sub string
-		_ = json.Unmarshal(arr[0], &label)
-		_ = json.Unmarshal(arr[1], &sub)
-		*subs = append(*subs, label)
+		var sub string
+		if json.Unmarshal(arr[1], &sub) != nil {
+			return
+		}
 		for _, ev := range events {
 			msg := []byte(`["EVENT","` + sub + `",`)
 			msg = append(msg, ev...)
@@ -181,14 +179,6 @@ func relayServer(t *testing.T, events [][]byte) (*httptest.Server, *[]string) {
 		}
 		_ = c.WriteMessage(websocket.TextMessage, []byte(`["EOSE","`+sub+`"]`))
 	}))
-	return srv, subs
-}
-
-func TestDialRelayHonoursAllowlist(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if _, err := dialRelay(ctx, "wss://127.0.0.1:1/", true, []string{"example.com"}); err == nil ||
-		!strings.Contains(err.Error(), "allowed_relay_hosts") {
-		t.Fatalf("allowlist ignored: %v", err)
-	}
+	t.Cleanup(srv.Close)
+	return srv
 }

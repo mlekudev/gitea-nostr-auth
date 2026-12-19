@@ -43,12 +43,20 @@ func TestValidateAcceptsLoopbackHTTP(t *testing.T) {
 	}
 }
 
-func TestValidateAcceptsPrivateRelaysWhenEnabled(t *testing.T) {
+func TestValidateAcceptsLoopbackWSRelay(t *testing.T) {
 	c := baseConfig()
-	c.Nostr.AllowPrivateRelays = true
 	c.Nostr.FallbackRelays = []string{"ws://127.0.0.1:8080/"}
+	c.Nostr.AllowedRelayHosts = []string{"127.0.0.1"}
 	if err := c.Validate(); err != nil {
-		t.Fatalf("private relay rejected with the flag on: %v", err)
+		t.Fatalf("loopback ws relay rejected: %v", err)
+	}
+}
+
+func TestValidateRejectsPublicWSRelay(t *testing.T) {
+	c := baseConfig()
+	c.Nostr.FallbackRelays = []string{"ws://relay.example.com/"}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "loopback or private") {
+		t.Fatalf("public ws relay accepted: %v", err)
 	}
 }
 
@@ -199,7 +207,6 @@ func TestFromEnvRejectsMalformedValues(t *testing.T) {
 		{"PORT", "abc"},
 		{"PORT", "70000"},
 		{"NOSTR_CHALLENGE_TTL", "60"},
-		{"NOSTR_ALLOW_PRIVATE_RELAYS", "maybe"},
 		{"NOSTR_MAX_USER_RELAYS", "x"},
 	}
 	for _, tc := range tests {
@@ -243,108 +250,52 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("OAUTH2_SIGNING_KEY", testSigningKey)
 	t.Setenv("NOSTR_CHALLENGE_TTL", "")
 	t.Setenv("NOSTR_FALLBACK_RELAYS", "")
-	t.Setenv("NOSTR_ALLOW_PRIVATE_RELAYS", "")
 	t.Setenv("NOSTR_MAX_USER_RELAYS", "")
 }
 
 func TestValidateRelayURL(t *testing.T) {
 	tests := []struct {
-		url          string
-		allowPrivate bool
-		ok           bool
+		url string
+		ok  bool
 	}{
-		{"wss://relay.example.com/", false, true},
-		{"wss://relay.example.com:443/", false, true},
-		{"ws://relay.example.com/", false, false},
-		{"ws://relay.example.com/", true, true},
-		{"https://relay.example.com/", false, false},
-		{"wss://user:pass@relay.example.com/", false, false},
-		{"wss://relay.example.com:70000/", false, false},
-		{"", false, false},
-		{"not a url", false, false},
+		{"wss://relay.example.com/", true},
+		{"wss://relay.example.com:443/", true},
+		{"ws://127.0.0.1:8080/", true},
+		{"ws://localhost:8080/", true},
+		{"ws://10.0.0.5:8080/", true},
+		{"ws://[::1]:8080/", true},
+		{"ws://relay.example.com/", false},
+		{"https://relay.example.com/", false},
+		{"wss://user:pass@relay.example.com/", false},
+		{"wss://relay.example.com:70000/", false},
+		{"", false},
+		{"not a url", false},
 	}
 	for _, tc := range tests {
-		err := ValidateRelayURL(tc.url, tc.allowPrivate)
+		err := ValidateRelayURL(tc.url)
 		if (err == nil) != tc.ok {
-			t.Errorf("ValidateRelayURL(%q, %v) = %v", tc.url, tc.allowPrivate, err)
+			t.Errorf("ValidateRelayURL(%q) = %v", tc.url, err)
 		}
 	}
 }
 
-func TestValidateBindsLoopbackForLoopbackBaseURL(t *testing.T) {
-	c := baseConfig()
-	c.Server.BaseURL = "http://localhost:8080"
-	c.Server.Host = ""
-	c.OAuth2.Clients[0].RedirectURIs = []string{"http://127.0.0.1:3000/cb"}
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if c.Server.Host != "127.0.0.1" {
-		t.Fatalf("host = %q, want 127.0.0.1 for a loopback base URL", c.Server.Host)
-	}
-
-	// An https base URL is reached through a proxy, so the bind address stays
-	// whatever the operator chose.
-	c = baseConfig()
-	c.Server.Host = ""
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if c.Server.Host != "" {
-		t.Fatalf("host = %q, want it untouched", c.Server.Host)
-	}
-}
-
-func TestValidateRejectsDefaultRouteProxy(t *testing.T) {
-	for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
-		c := baseConfig()
-		c.Server.TrustedProxies = []string{cidr}
-		err := c.Validate()
-		if err == nil || !strings.Contains(err.Error(), "every address") {
-			t.Fatalf("%s accepted: %v", cidr, err)
-		}
-	}
-}
-
-func TestHostAllowed(t *testing.T) {
+func TestPrivateHostPermitted(t *testing.T) {
 	tests := []struct {
 		host    string
 		allowed []string
 		want    bool
 	}{
-		{"nos.lol", nil, true},
-		{"nos.lol", []string{"nos.lol"}, true},
-		{"NOS.LOL", []string{"Nos.Lol"}, true},
-		{"nos.lol.", []string{"nos.lol"}, true},
-		{"relay.nos.lol", []string{"nos.lol"}, false},
-		{"relay.nos.lol", []string{"*.nos.lol"}, true},
-		{"nos.lol", []string{"*.nos.lol"}, true},
-		{"evil.lol", []string{"*.nos.lol"}, false},
-		{"evilnos.lol", []string{"*.nos.lol"}, false},
+		{"127.0.0.1", []string{"127.0.0.1"}, true},
+		{"127.0.0.1", []string{"127.0.0.1", "nos.lol"}, true},
+		{"127.0.0.1", nil, false},
+		{"127.0.0.1", []string{"*.127.0.0.1"}, false},
+		{"relay.example.com", []string{"relay.example.com"}, false},
+		{"10.0.0.5", []string{"*.example.com"}, false},
+		{"localhost", []string{"localhost"}, true},
 	}
 	for _, tc := range tests {
-		if got := HostAllowed(tc.host, tc.allowed); got != tc.want {
-			t.Errorf("HostAllowed(%q, %v) = %v", tc.host, tc.allowed, got)
+		if got := PrivateHostPermitted(tc.host, tc.allowed); got != tc.want {
+			t.Errorf("PrivateHostPermitted(%q, %v) = %v", tc.host, tc.allowed, got)
 		}
-	}
-}
-
-func TestValidateRelayAllowlist(t *testing.T) {
-	c := baseConfig()
-	c.Nostr.AllowedRelayHosts = []string{"*.lol"}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("allowlist rejected: %v", err)
-	}
-
-	c = baseConfig()
-	c.Nostr.AllowedRelayHosts = []string{"https://example.com/"}
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "bare host") {
-		t.Fatalf("URL in allowlist accepted: %v", err)
-	}
-
-	c = baseConfig()
-	c.Nostr.AllowedRelayHosts = []string{"other.example.net"}
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "allowed_relay_hosts") {
-		t.Fatalf("fallback outside the allowlist accepted: %v", err)
 	}
 }

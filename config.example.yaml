@@ -58,8 +58,10 @@ nostr:
   # exact host or "*.example.com" for that host and its subdomains. Empty means
   # any host whose addresses pass the public-address check. Every entry of
   # fallback_relays must be allowed or the server refuses to start.
+  #
+  # A relay that resolves to a loopback, private or link-local address is refused
+  # unless its host is named here as an exact entry (not a wildcard). That is the
+  # only way to reach a local relay, and it is per host on purpose: ws:// and
+  # internal addresses are a development decision, not a global switch.
   allowed_relay_hosts: []
-  # Development only: allow ws:// and relay hosts on loopback, private and
-  # link-local addresses. Never enable this in production; it turns a user's
-  # relay list into an internal network request.
-  allow_private_relays: false
+

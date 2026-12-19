@@ -374,6 +374,7 @@ go1.26.12 and were exercised end to end against a running server.
 
 
 
+
 ## Second pass (2026-12-19)
 
 Scope: 2631 lines of non-test Go, read in full after the `git.smesh.lol/orly`
@@ -390,11 +391,11 @@ client secret. I could not find a path from an unauthenticated request to a
 credential for a pubkey the attacker does not control.
 
 What is left is availability, one SSRF bypass, and configuration footguns.
-Everything except R8, R10 and R12 has been addressed: R2 with a replacement
-relay client and an optional host allowlist, R7 with an operator-supplied key,
-R11 by shortening the token lifetime, R13 with cache bounds. R1 is documented
-rather than enforced, R10 is a decision, R12 belongs to Gitea. The suite is 65
-test functions.
+Everything except R10 (a decision) and R12 (Gitea's side) is closed. R2 moved
+into a dialer handed to the relay client, R5 into an event budget on that client,
+both added upstream on branch `ws-dialer`; R7 uses an operator-supplied key, R11
+a one hour token, R13 bounded caches, R8 a per-host rule instead of a global
+flag. R1 stays documentation. The suite is 65 test functions.
 
 ### R1 (high, availability) - per-IP limits collapse to one bucket behind a proxy (fixed)
 
@@ -470,7 +471,10 @@ Fix: count every received event toward the cap, and set a lower read limit for
 this use.
 
 
-**Fixed.** The local relay client counts every `EVENT` frame against the cap, accepted or not. A test streams 50 forged events at a cap of 5 and gets nothing back.
+**Fixed.** orly's client now takes `ws.WithEventBudget(n)` (branch `ws-dialer`):
+it closes the connection once n `EVENT` frames have arrived, accepted or not, so
+the work a relay can force is bounded by frames rather than by the read timeout.
+The auth server passes the per-relay cap. The budget's own test is upstream.
 
 ### R6 (low, availability) - global challenge cap blocks logins (fixed)
 
@@ -510,7 +514,12 @@ Fix: reject a proxy list containing a default route, and make
 `allow_private_relays` log at startup and in the discovery document.
 
 
-**Partly fixed.** A `server.trusted_proxies` entry with a zero-length mask is rejected at startup. `nostr.allow_private_relays` still only warns.
+**Fixed.** `nostr.allow_private_relays` is gone. A relay that resolves to a
+loopback, private or link-local address is refused unless its host is an exact
+`nostr.allowed_relay_hosts` entry; a wildcard entry does not permit one, because a
+wildcard is a name pattern and names can be rebound. `ws://` is accepted only for
+a loopback or private host, and the same address rule then applies. A
+`server.trusted_proxies` entry with a zero-length mask is rejected at startup.
 
 ### R9 (low, interop) - Basic auth credentials are form-decoded (fixed)
 

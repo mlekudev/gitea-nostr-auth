@@ -60,9 +60,6 @@ type ClientConfig struct {
 type NostrConfig struct {
 	ChallengeTTL   time.Duration `yaml:"challenge_ttl"`
 	FallbackRelays []string      `yaml:"fallback_relays"`
-	// AllowPrivateRelays permits loopback, private and link-local relay hosts.
-	// It exists for local development and must never be enabled in production.
-	AllowPrivateRelays bool `yaml:"allow_private_relays"`
 	// MaxUserRelays caps how many relays are taken from a user's NIP-65 list.
 	MaxUserRelays int `yaml:"max_user_relays"`
 	// AllowedRelayHosts, when non-empty, is the only set of hosts the server will
@@ -162,15 +159,6 @@ func FromEnv() (*Config, error) {
 	}
 	if relays := os.Getenv("NOSTR_FALLBACK_RELAYS"); relays != "" {
 		cfg.Nostr.FallbackRelays = splitTrim(relays)
-	}
-	if raw := os.Getenv("NOSTR_ALLOW_PRIVATE_RELAYS"); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"NOSTR_ALLOW_PRIVATE_RELAYS %q is not a boolean: %w", raw, err,
-			)
-		}
-		cfg.Nostr.AllowPrivateRelays = b
 	}
 	if n := os.Getenv("NOSTR_MAX_USER_RELAYS"); n != "" {
 		v, err := strconv.Atoi(n)
@@ -313,7 +301,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("nostr.fallback_relays is empty")
 	}
 	for _, r := range c.Nostr.FallbackRelays {
-		if err := ValidateRelayURL(r, c.Nostr.AllowPrivateRelays); err != nil {
+		if err := ValidateRelayURL(r); err != nil {
 			return fmt.Errorf("nostr.fallback_relays: %w", err)
 		}
 	}
@@ -373,10 +361,12 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ValidateRelayURL checks a relay address for shape only: scheme, host, port and
-// absence of userinfo. Address resolution and non-public range checks happen at
-// connect time, in the nostr package, so that a DNS outage cannot stop startup.
-func ValidateRelayURL(raw string, allowPrivate bool) error {
+// ValidateRelayURL checks a relay address for shape: scheme, host, port and
+// absence of userinfo. Plain ws is only accepted for a loopback or private host,
+// which is the local development case. Address resolution and the public-range
+// check happen at connect time, in the nostr package, so a DNS outage cannot stop
+// startup.
+func ValidateRelayURL(raw string) error {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return fmt.Errorf("empty relay URL")
@@ -388,9 +378,9 @@ func ValidateRelayURL(raw string, allowPrivate bool) error {
 	switch u.Scheme {
 	case "wss":
 	case "ws":
-		if !allowPrivate {
+		if !isPrivateHost(u.Hostname()) {
 			return fmt.Errorf(
-				"relay %q: ws is only allowed with allow_private_relays", raw,
+				"relay %q: ws is only allowed for loopback or private hosts", raw,
 			)
 		}
 	default:
@@ -441,6 +431,18 @@ func ValidateRelayHostPattern(s string) error {
 	return nil
 }
 
+// isPrivateHost reports whether the host is loopback, private or link-local.
+func isPrivateHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
 // HostAllowed reports whether host matches the allowlist. An empty allowlist
 // allows everything; the address rules still apply at dial time.
 func HostAllowed(host string, allowed []string) bool {
@@ -462,6 +464,29 @@ func HostAllowed(host string, allowed []string) bool {
 		}
 	}
 	return false
+}
+
+// HostExplicitlyAllowed reports whether host matches an exact, non-wildcard
+// allowlist entry. Only these entries let a relay resolve to a private address:
+// a wildcard is a name pattern, and a name can be rebound.
+func HostExplicitlyAllowed(host string, allowed []string) bool {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	for _, a := range allowed {
+		a = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a)), ".")
+		if a == "" || strings.HasPrefix(a, "*.") {
+			continue
+		}
+		if h == a {
+			return true
+		}
+	}
+	return false
+}
+
+// PrivateHostPermitted reports whether the host is private and explicitly
+// allowlisted, which is the only case where the public-address check is skipped.
+func PrivateHostPermitted(host string, allowed []string) bool {
+	return isPrivateHost(host) && HostExplicitlyAllowed(host, allowed)
 }
 
 func (c *Config) GetClient(clientID string) *ClientConfig {

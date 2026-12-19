@@ -51,7 +51,7 @@ func newTestHandler(t *testing.T) *Handler {
 		},
 	}
 	fetcher, err := nostr.NewFetcher(
-		cfg.Nostr.FallbackRelays, false, cfg.Nostr.MaxUserRelays, cfg.Nostr.AllowedRelayHosts,
+		cfg.Nostr.FallbackRelays, cfg.Nostr.MaxUserRelays, cfg.Nostr.AllowedRelayHosts,
 	)
 	if err != nil {
 		t.Fatal(err)

@@ -167,13 +167,14 @@ Default relays used for initial queries (configurable):
   in constant time, and an empty secret is always rejected
 - Client credentials are only accepted over the token endpoint; no CORS is
   served, because the flow is server to server plus a same-origin login page
-- Relay URLs must be `wss://` and resolve to public addresses; loopback, private
-  and link-local targets are refused unless `nostr.allow_private_relays` is on.
-  The host is resolved once and the dial is pinned to the address that was
-  checked, so a DNS server cannot answer differently to the check and the dial.
-  `nostr.allowed_relay_hosts` narrows this further to an explicit host list
-  (exact hosts or `*.example.com`); startup fails if a fallback relay is outside
-  it
+- Relay URLs must be `wss://` (or `ws://` for a loopback or private host) and
+  resolve to public addresses. Loopback, private and link-local targets are
+  refused unless the host is named as an exact entry in
+  `nostr.allowed_relay_hosts`; a wildcard entry does not permit one. The host is
+  resolved once and the dial is pinned to the address that was checked, so a DNS
+  server cannot answer differently to the check and the dial.
+  `nostr.allowed_relay_hosts` (exact hosts or `*.example.com`) restricts every
+  connection; startup fails if a fallback relay is outside it
 - Request bodies are capped, the HTTP server has read/write/idle timeouts, and
   each endpoint has a per-IP rate limit
 - Responses carry a strict CSP, `frame-ancestors 'none'`, nosniff, no-referrer

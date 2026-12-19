@@ -1,6 +1,7 @@
 package nostr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"git.smesh.lol/orly/pkg/nostr/encoders/kind"
 	"git.smesh.lol/orly/pkg/nostr/encoders/tag"
 	"git.smesh.lol/orly/pkg/nostr/utils/normalize"
+	"git.smesh.lol/orly/pkg/nostr/ws"
 
 	"github.com/mlekudev/gitea-nostr-auth/internal/config"
 )
@@ -38,7 +40,6 @@ const (
 // Fetcher handles fetching relay lists and profiles from Nostr relays
 type Fetcher struct {
 	fallbackRelays []string
-	allowPrivate   bool
 	maxUserRelays  int
 	allowedHosts   []string
 
@@ -74,10 +75,15 @@ type profileCall struct {
 // NewFetcher creates a Fetcher. Fallback relay addresses are validated before
 // the server starts; per-connection address checks happen at dial time.
 func NewFetcher(
-	fallbackRelays []string, allowPrivate bool, maxUserRelays int, allowedHosts []string,
+	fallbackRelays []string, maxUserRelays int, allowedHosts []string,
 ) (*Fetcher, error) {
 	for _, r := range fallbackRelays {
-		if err := config.ValidateRelayURL(r, allowPrivate); err != nil {
+		if err := config.ValidateRelayURL(r); err != nil {
+			return nil, err
+		}
+	}
+	for _, h := range allowedHosts {
+		if err := config.ValidateRelayHostPattern(h); err != nil {
 			return nil, err
 		}
 	}
@@ -86,7 +92,6 @@ func NewFetcher(
 	}
 	return &Fetcher{
 		fallbackRelays: fallbackRelays,
-		allowPrivate:   allowPrivate,
 		maxUserRelays:  maxUserRelays,
 		allowedHosts:   allowedHosts,
 		relayCache:     make(map[string]*relayListCacheEntry),
@@ -318,7 +323,7 @@ func (f *Fetcher) relayURLsFor(ctx context.Context, pubkey string) []string {
 		if !r.Read || seen[r.URL] {
 			continue
 		}
-		if err := config.ValidateRelayURL(r.URL, f.allowPrivate); err != nil {
+		if err := config.ValidateRelayURL(r.URL); err != nil {
 			log.Printf(
 				"ignoring relay %q from %s: %v", truncateURL(r.URL), pubkey,
 				err,
@@ -443,17 +448,56 @@ func (f *Fetcher) queryRelays(
 				return
 			}
 
-			evs, err := queryRelay(
-				ctx, relayURL, ff, author, expectedKind, maxEventsPerQuery,
-				f.allowPrivate, f.allowedHosts,
+			relay, err := ws.RelayConnect(
+				ctx, relayURL,
+				ws.WithDialer(f.dial),
+				ws.WithEventBudget(maxEventsPerQuery),
 			)
 			if err != nil {
 				log.Printf("relay %q: %v", truncateURL(relayURL), err)
 				return
 			}
-			eventsMu.Lock()
-			events = append(events, evs...)
-			eventsMu.Unlock()
+			defer relay.Close()
+
+			sub, err := relay.Subscribe(ctx, filter.NewS(ff))
+			if err != nil {
+				return
+			}
+			defer sub.Unsub()
+
+			count := 0
+			for {
+				select {
+				case ev, ok := <-sub.Events:
+					if !ok {
+						return
+					}
+					// Defence in depth: the client verifies the signature and
+					// the event ID, and applies the filter, but the author and
+					// the ID are checked again here.
+					if ev.Kind != expectedKind {
+						continue
+					}
+					if !bytes.Equal(ev.Pubkey, author) {
+						continue
+					}
+					if !bytes.Equal(ev.ID, ev.GetIDBytes()) {
+						continue
+					}
+					eventsMu.Lock()
+					events = append(events, ev)
+					n := len(events)
+					eventsMu.Unlock()
+					count++
+					if count >= maxEventsPerQuery || n >= maxEventsPerQuery*4 {
+						return
+					}
+				case <-sub.EndOfStoredEvents:
+					return
+				case <-ctx.Done():
+					return
+				}
+			}
 		}(raw)
 	}
 

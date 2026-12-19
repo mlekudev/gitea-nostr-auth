@@ -65,7 +65,6 @@ func main() {
 	store := oauth2.NewMemoryStore()
 	fetcher, err := nostr.NewFetcher(
 		cfg.Nostr.FallbackRelays,
-		cfg.Nostr.AllowPrivateRelays,
 		cfg.Nostr.MaxUserRelays,
 		cfg.Nostr.AllowedRelayHosts,
 	)
@@ -105,9 +104,6 @@ func main() {
 	log.Printf(
 		"Fallback relays: %s", strings.Join(cfg.Nostr.FallbackRelays, ", "),
 	)
-	if cfg.Nostr.AllowPrivateRelays {
-		log.Printf("WARNING: nostr.allow_private_relays is enabled; relay hosts are not restricted to public addresses")
-	}
 
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(
 		err, http.ErrServerClosed,
