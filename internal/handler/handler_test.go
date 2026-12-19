@@ -46,7 +46,9 @@ func newTestHandler(t *testing.T) *Handler {
 			MaxUserRelays:  10,
 		},
 	}
-	fetcher, err := nostr.NewFetcher(cfg.Nostr.FallbackRelays, false, cfg.Nostr.MaxUserRelays)
+	fetcher, err := nostr.NewFetcher(
+		cfg.Nostr.FallbackRelays, false, cfg.Nostr.MaxUserRelays, cfg.Nostr.AllowedRelayHosts,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,4 +462,17 @@ func verifyIDToken(t *testing.T, h *Handler, token string) bool {
 		return rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig) == nil
 	}
 	return false
+}
+
+func TestSecretMatchesRawAndEncoded(t *testing.T) {
+	const s = "abc+def0123456789"
+	if !secretMatches(s, s) {
+		t.Fatal("raw secret rejected")
+	}
+	if !secretMatches(s, url.QueryEscape(s)) {
+		t.Fatal("form-encoded secret rejected")
+	}
+	if secretMatches(s, "wrong") {
+		t.Fatal("wrong secret accepted")
+	}
 }

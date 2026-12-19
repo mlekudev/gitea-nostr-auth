@@ -2,7 +2,6 @@ package handler
 
 import (
 	"encoding/json"
-	"log"
 	"net/http"
 	"strings"
 
@@ -46,7 +45,6 @@ func (h *Handler) UserInfo(w http.ResponseWriter, r *http.Request) {
 	pubkey := accessToken.Pubkey
 	npub := nostr.PubkeyToNpub(pubkey)
 
-	log.Printf("Fetching profile for %s from relays...", nostr.TruncateNpub(npub))
 	profile := h.fetcher.FetchProfile(r.Context(), pubkey)
 
 	response := UserInfoResponse{
@@ -58,8 +56,6 @@ func (h *Handler) UserInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if profile != nil {
-		log.Printf("Got profile for %s", nostr.TruncateNpub(npub))
-
 		if display := profile.GetDisplayName(); display != "" {
 			response.Name = nostr.SanitizeText(display, 64)
 		}

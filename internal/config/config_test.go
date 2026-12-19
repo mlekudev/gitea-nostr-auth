@@ -265,3 +265,81 @@ func TestValidateRelayURL(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateBindsLoopbackForLoopbackBaseURL(t *testing.T) {
+	c := baseConfig()
+	c.Server.BaseURL = "http://localhost:8080"
+	c.Server.Host = ""
+	c.OAuth2.Clients[0].RedirectURIs = []string{"http://127.0.0.1:3000/cb"}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Server.Host != "127.0.0.1" {
+		t.Fatalf("host = %q, want 127.0.0.1 for a loopback base URL", c.Server.Host)
+	}
+
+	// An https base URL is reached through a proxy, so the bind address stays
+	// whatever the operator chose.
+	c = baseConfig()
+	c.Server.Host = ""
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Server.Host != "" {
+		t.Fatalf("host = %q, want it untouched", c.Server.Host)
+	}
+}
+
+func TestValidateRejectsDefaultRouteProxy(t *testing.T) {
+	for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+		c := baseConfig()
+		c.Server.TrustedProxies = []string{cidr}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "every address") {
+			t.Fatalf("%s accepted: %v", cidr, err)
+		}
+	}
+}
+
+func TestHostAllowed(t *testing.T) {
+	tests := []struct {
+		host    string
+		allowed []string
+		want    bool
+	}{
+		{"nos.lol", nil, true},
+		{"nos.lol", []string{"nos.lol"}, true},
+		{"NOS.LOL", []string{"Nos.Lol"}, true},
+		{"nos.lol.", []string{"nos.lol"}, true},
+		{"relay.nos.lol", []string{"nos.lol"}, false},
+		{"relay.nos.lol", []string{"*.nos.lol"}, true},
+		{"nos.lol", []string{"*.nos.lol"}, true},
+		{"evil.lol", []string{"*.nos.lol"}, false},
+		{"evilnos.lol", []string{"*.nos.lol"}, false},
+	}
+	for _, tc := range tests {
+		if got := HostAllowed(tc.host, tc.allowed); got != tc.want {
+			t.Errorf("HostAllowed(%q, %v) = %v", tc.host, tc.allowed, got)
+		}
+	}
+}
+
+func TestValidateRelayAllowlist(t *testing.T) {
+	c := baseConfig()
+	c.Nostr.AllowedRelayHosts = []string{"*.lol"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("allowlist rejected: %v", err)
+	}
+
+	c = baseConfig()
+	c.Nostr.AllowedRelayHosts = []string{"https://example.com/"}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "bare host") {
+		t.Fatalf("URL in allowlist accepted: %v", err)
+	}
+
+	c = baseConfig()
+	c.Nostr.AllowedRelayHosts = []string{"other.example.net"}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "allowed_relay_hosts") {
+		t.Fatalf("fallback outside the allowlist accepted: %v", err)
+	}
+}

@@ -12,6 +12,8 @@ const (
 	// MaxChallenges bounds outstanding login challenges so that an unauthenticated
 	// client cannot grow the map without limit.
 	MaxChallenges = 10000
+	// MaxChallengesPerIP bounds how many of those one client address can hold.
+	MaxChallengesPerIP = 100
 	// MaxAuthCodes bounds outstanding authorization codes.
 	MaxAuthCodes = 10000
 	// MaxAccessTokens bounds live access tokens.
@@ -41,6 +43,7 @@ type AuthCode struct {
 
 // ChallengeRequest is the input for CreateChallenge.
 type ChallengeRequest struct {
+	ClientIP            string
 	ClientID            string
 	State               string
 	RedirectURI         string
@@ -52,6 +55,7 @@ type ChallengeRequest struct {
 // Challenge represents a Nostr authentication challenge
 type Challenge struct {
 	Nonce               string
+	ClientIP            string
 	ClientID            string
 	State               string
 	RedirectURI         string
@@ -88,17 +92,19 @@ type Store interface {
 
 // MemoryStore is an in-memory implementation of Store
 type MemoryStore struct {
-	challenges   map[string]*Challenge
-	authCodes    map[string]*AuthCode
-	accessTokens map[string]*AccessToken
-	mu           sync.Mutex
+	challenges     map[string]*Challenge
+	challengePerIP map[string]int
+	authCodes      map[string]*AuthCode
+	accessTokens   map[string]*AccessToken
+	mu             sync.Mutex
 }
 
 func NewMemoryStore() *MemoryStore {
 	s := &MemoryStore{
-		challenges:   make(map[string]*Challenge),
-		authCodes:    make(map[string]*AuthCode),
-		accessTokens: make(map[string]*AccessToken),
+		challenges:     make(map[string]*Challenge),
+		challengePerIP: make(map[string]int),
+		authCodes:      make(map[string]*AuthCode),
+		accessTokens:   make(map[string]*AccessToken),
 	}
 	go s.cleanup()
 	return s
@@ -113,6 +119,7 @@ func (s *MemoryStore) cleanup() {
 		for k, v := range s.challenges {
 			if now.After(v.ExpiresAt) {
 				delete(s.challenges, k)
+				s.releaseChallengeIPLocked(v.ClientIP)
 			}
 		}
 		for k, v := range s.authCodes {
@@ -146,6 +153,7 @@ func (s *MemoryStore) CreateChallenge(req ChallengeRequest, ttl time.Duration) (
 	now := time.Now()
 	challenge := &Challenge{
 		Nonce:               nonce,
+		ClientIP:            req.ClientIP,
 		ClientID:            req.ClientID,
 		State:               req.State,
 		RedirectURI:         req.RedirectURI,
@@ -161,8 +169,25 @@ func (s *MemoryStore) CreateChallenge(req ChallengeRequest, ttl time.Duration) (
 	if len(s.challenges) >= MaxChallenges {
 		return nil, ErrCapacity
 	}
+	if req.ClientIP != "" && s.challengePerIP[req.ClientIP] >= MaxChallengesPerIP {
+		return nil, ErrCapacity
+	}
 	s.challenges[nonce] = challenge
+	if req.ClientIP != "" {
+		s.challengePerIP[req.ClientIP]++
+	}
 	return challenge, nil
+}
+
+func (s *MemoryStore) releaseChallengeIPLocked(ip string) {
+	if ip == "" {
+		return
+	}
+	if n := s.challengePerIP[ip]; n > 1 {
+		s.challengePerIP[ip] = n - 1
+		return
+	}
+	delete(s.challengePerIP, ip)
 }
 
 func (s *MemoryStore) TakeChallenge(nonce string) (*Challenge, error) {
@@ -173,6 +198,7 @@ func (s *MemoryStore) TakeChallenge(nonce string) (*Challenge, error) {
 		return nil, nil
 	}
 	delete(s.challenges, nonce)
+	s.releaseChallengeIPLocked(challenge.ClientIP)
 	if time.Now().After(challenge.ExpiresAt) {
 		return nil, nil
 	}

@@ -62,6 +62,10 @@ type NostrConfig struct {
 	AllowPrivateRelays bool `yaml:"allow_private_relays"`
 	// MaxUserRelays caps how many relays are taken from a user's NIP-65 list.
 	MaxUserRelays int `yaml:"max_user_relays"`
+	// AllowedRelayHosts, when non-empty, is the only set of hosts the server will
+	// connect to. An entry is an exact host, or "*.example.com" for that host and
+	// every subdomain of it.
+	AllowedRelayHosts []string `yaml:"allowed_relay_hosts"`
 }
 
 func Load(path string) (*Config, error) {
@@ -239,6 +243,11 @@ func (c *Config) Validate() error {
 			"server.base_url must not carry a path, got %q", c.Server.BaseURL,
 		)
 	}
+	// A loopback base URL means the operator is running this locally. Do not
+	// silently listen on every interface in that case.
+	if c.Server.Host == "" && isLoopbackHost(base.Hostname()) {
+		c.Server.Host = "127.0.0.1"
+	}
 	if len(c.OAuth2.Clients) == 0 {
 		return fmt.Errorf("oauth2.clients is empty")
 	}
@@ -296,6 +305,24 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("nostr.fallback_relays: %w", err)
 		}
 	}
+	for _, h := range c.Nostr.AllowedRelayHosts {
+		if err := ValidateRelayHostPattern(h); err != nil {
+			return fmt.Errorf("nostr.allowed_relay_hosts: %w", err)
+		}
+	}
+	if len(c.Nostr.AllowedRelayHosts) > 0 {
+		for _, r := range c.Nostr.FallbackRelays {
+			u, err := url.Parse(r)
+			if err != nil {
+				return fmt.Errorf("nostr.fallback_relays: %w", err)
+			}
+			if !HostAllowed(u.Hostname(), c.Nostr.AllowedRelayHosts) {
+				return fmt.Errorf(
+					"nostr.fallback_relays: %q is not in nostr.allowed_relay_hosts", r,
+				)
+			}
+		}
+	}
 	if c.Nostr.MaxUserRelays < 1 || c.Nostr.MaxUserRelays > 50 {
 		return fmt.Errorf("nostr.max_user_relays must be between 1 and 50")
 	}
@@ -313,6 +340,12 @@ func (c *Config) TrustedProxyNets() ([]*net.IPNet, error) {
 		if err != nil {
 			return nil, fmt.Errorf(
 				"server.trusted_proxies: %q is not a CIDR", s,
+			)
+		}
+		if ones, _ := n.Mask.Size(); ones == 0 {
+			return nil, fmt.Errorf(
+				"server.trusted_proxies: %q trusts every address, which makes "+
+					"X-Forwarded-For spoofable", s,
 			)
 		}
 		out = append(out, n)
@@ -364,6 +397,59 @@ func ValidateRelayURL(raw string, allowPrivate bool) error {
 		}
 	}
 	return nil
+}
+
+// ValidateRelayHostPattern checks one allowed_relay_hosts entry: a hostname or
+// IP, optionally prefixed with "*." to match that host and its subdomains.
+func ValidateRelayHostPattern(s string) error {
+	h := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(s)), "*.")
+	if h == "" {
+		return fmt.Errorf("empty host in %q", s)
+	}
+	if len(h) > 253 {
+		return fmt.Errorf("host %q is too long", s)
+	}
+	if strings.ContainsAny(h, "/:@?#[] \t") {
+		return fmt.Errorf("host %q must be a bare host, not a URL", s)
+	}
+	if net.ParseIP(h) != nil {
+		return nil
+	}
+	if strings.Contains(h, "..") || strings.HasPrefix(h, ".") ||
+		strings.HasSuffix(h, ".") || strings.HasPrefix(h, "-") ||
+		strings.HasSuffix(h, "-") || strings.Contains(h, ".-") ||
+		strings.Contains(h, "-.") {
+		return fmt.Errorf("host %q is malformed", s)
+	}
+	for _, r := range h {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '.' && r != '-' {
+			return fmt.Errorf("host %q carries an invalid character", s)
+		}
+	}
+	return nil
+}
+
+// HostAllowed reports whether host matches the allowlist. An empty allowlist
+// allows everything; the address rules still apply at dial time.
+func HostAllowed(host string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	for _, a := range allowed {
+		a = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a)), ".")
+		if strings.HasPrefix(a, "*.") {
+			base := a[2:]
+			if h == base || strings.HasSuffix(h, "."+base) {
+				return true
+			}
+			continue
+		}
+		if h == a {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Config) GetClient(clientID string) *ClientConfig {

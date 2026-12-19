@@ -6,12 +6,16 @@
 server:
   # Port to listen on
   port: 8080
-  # Host to bind to (empty or 0.0.0.0 for all interfaces)
+  # Host to bind to. Empty binds every interface, except when base_url is a
+  # loopback address, in which case it binds 127.0.0.1.
   host: ""
   # Public base URL, used as the OIDC issuer and in the login page.
   # Must be https and must not carry a path.
   base_url: "http://localhost:8080"
   # Only these CIDRs may set X-Forwarded-For. Leave empty to ignore the header.
+  # Rate limits are per client address, so if a reverse proxy sits in front of
+  # this server, the proxy's address must be listed here, or every client shares
+  # one rate-limit bucket and one client can exhaust it for everyone.
   trusted_proxies: []
   # trusted_proxies:
   #   - "127.0.0.1/32"
@@ -40,6 +44,11 @@ nostr:
     - "wss://purplepag.es/"
   # Cap on relays taken from a user's NIP-65 list (1-50)
   max_user_relays: 10
+  # Optional: restrict every relay connection to these hosts. An entry is an
+  # exact host or "*.example.com" for that host and its subdomains. Empty means
+  # any host whose addresses pass the public-address check. Every entry of
+  # fallback_relays must be allowed or the server refuses to start.
+  allowed_relay_hosts: []
   # Development only: allow ws:// and relay hosts on loopback, private and
   # link-local addresses. Never enable this in production; it turns a user's
   # relay list into an internal network request.

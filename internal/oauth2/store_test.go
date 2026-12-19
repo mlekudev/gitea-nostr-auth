@@ -104,3 +104,30 @@ func TestTokenLength(t *testing.T) {
 		t.Errorf("access token length = %d, want 64 hex chars", len(tok.Token))
 	}
 }
+
+func TestChallengePerIPCap(t *testing.T) {
+	s := NewMemoryStore()
+	const ip = "203.0.113.7"
+	var first *Challenge
+	for i := 0; i < MaxChallengesPerIP; i++ {
+		ch, err := s.CreateChallenge(ChallengeRequest{ClientID: "gitea", ClientIP: ip}, time.Minute)
+		if err != nil {
+			t.Fatalf("challenge %d: %v", i, err)
+		}
+		if first == nil {
+			first = ch
+		}
+	}
+	if _, err := s.CreateChallenge(ChallengeRequest{ClientID: "gitea", ClientIP: ip}, time.Minute); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("cap not enforced: %v", err)
+	}
+	if _, err := s.CreateChallenge(ChallengeRequest{ClientID: "gitea", ClientIP: "203.0.113.8"}, time.Minute); err != nil {
+		t.Fatalf("one address exhausted another: %v", err)
+	}
+	if _, err := s.TakeChallenge(first.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateChallenge(ChallengeRequest{ClientID: "gitea", ClientIP: ip}, time.Minute); err != nil {
+		t.Fatalf("slot not released: %v", err)
+	}
+}

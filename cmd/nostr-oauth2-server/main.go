@@ -55,12 +55,19 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid configuration: %v", err)
 	}
+	if len(proxies) == 0 {
+		log.Printf(
+			"WARNING: server.trusted_proxies is empty; rate limits key on the peer " +
+				"address, so behind a reverse proxy every client shares one bucket",
+		)
+	}
 
 	store := oauth2.NewMemoryStore()
 	fetcher, err := nostr.NewFetcher(
 		cfg.Nostr.FallbackRelays,
 		cfg.Nostr.AllowPrivateRelays,
 		cfg.Nostr.MaxUserRelays,
+		cfg.Nostr.AllowedRelayHosts,
 	)
 	if err != nil {
 		log.Fatalf("invalid relay configuration: %v", err)

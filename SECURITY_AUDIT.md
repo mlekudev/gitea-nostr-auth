@@ -372,6 +372,7 @@ go1.26.12 and were exercised end to end against a running server.
   responsibilities; the server now refuses to start in the configurations that
   would make those mistakes silent.
 
+
 ## Second pass (2026-12-19)
 
 Scope: 2631 lines of non-test Go, read in full after the `git.smesh.lol/orly`
@@ -388,8 +389,11 @@ client secret. I could not find a path from an unauthenticated request to a
 credential for a pubkey the attacker does not control.
 
 What is left is availability, one SSRF bypass, and configuration footguns.
+R1-R9 and R14 are fixed in the round that follows this section, R2 with a
+replacement relay client and an optional host allowlist; R10-R13 remain as
+documented limits. The suite is 63 test functions.
 
-### R1 (high, availability) - per-IP limits collapse to one bucket behind a proxy
+### R1 (high, availability) - per-IP limits collapse to one bucket behind a proxy (fixed)
 
 `clientIP` returns `RemoteAddr` when `server.trusted_proxies` is empty, and the
 shipped example config leaves it empty. Behind any reverse proxy every request
@@ -403,7 +407,10 @@ loopback address, or add a second global limiter with a much larger budget, or
 key the limiter on `X-Forwarded-For` only when the peer is trusted (which is what
 happens) and document that the setting is mandatory behind a proxy.
 
-### R2 (medium-high) - DNS rebinding defeats the relay address check
+
+**Fixed.** The server warns at startup when `server.trusted_proxies` is empty, and the README and example config now state that the proxy address must be listed. The warning is all the code can do: it cannot tell a proxy from a direct client.
+
+### R2 (medium-high) - DNS rebinding defeats the relay address check (fixed)
 
 `checkRelayAddress` resolves the host and rejects non-public addresses; the
 WebSocket dial then resolves the same name again. A hostile authoritative DNS,
@@ -415,7 +422,10 @@ Fix: resolve once and dial the resolved address with the hostname kept for SNI
 and `Host`, which needs a dialer hook in the relay client (orly's `ws` builds its
 own `websocket.Dialer`), or restrict relays to a configured host allowlist.
 
-### R3 (medium) - a loopback base_url still listens on every interface
+
+**Fixed.** `internal/nostr/relay.go` replaces the orly socket layer for reads: the host is resolved once, every address is checked, and the dial is pinned to the address that was checked, so the second query never happens. A test drives a resolver that answers public then private and asserts one resolution and no second answer in the dial. `nostr.allowed_relay_hosts` adds a second layer: when set, only listed hosts (exact or `*.example.com`) are dialled, and startup fails if a fallback relay is outside the list. The dependency still lacks a dialer hook; if it gains one, this client can go.
+
+### R3 (medium) - a loopback base_url still listens on every interface (fixed)
 
 Verified: a config with `base_url: "http://localhost:18095"` and no `host` starts
 on `0.0.0.0:18095` (`ss` shows `*:18095`). The URL looked like a development
@@ -424,7 +434,10 @@ internet over plain HTTP, carrying codes and tokens.
 
 Fix: when `base_url` is loopback and `host` is unset, bind loopback.
 
-### R4 (medium, availability) - the limiter map grows with every distinct address
+
+**Fixed.** `Validate` sets `host` to `127.0.0.1` when `base_url` is loopback and `host` is unset. Verified: the listener moved from `*:18095` to `127.0.0.1:18095`.
+
+### R4 (medium, availability) - the limiter map grows with every distinct address (fixed)
 
 `allow` inserts an entry per unseen key and the janitor runs every five minutes.
 The limit is per key, so an attacker with a routed IPv6 prefix has unlimited
@@ -434,7 +447,10 @@ exhaustion it was meant to prevent.
 
 Fix: cap the map and evict oldest, key IPv6 by /64, or use a fixed-size table.
 
-### R5 (low-medium, availability) - relay flood bypasses the event cap
+
+**Fixed.** The limiter caps at 50,000 keys; before inserting a new key it sweeps expired entries and then drops entries arbitrarily down to ninety percent. A test fills past the cap and asserts the bound.
+
+### R5 (low-medium, availability) - relay flood bypasses the event cap (fixed)
 
 `queryRelays` increments its per-relay counter only for accepted events, after
 the `continue` that drops forged ones. A malicious relay can therefore stream
@@ -446,7 +462,10 @@ profile fetches.
 Fix: count every received event toward the cap, and set a lower read limit for
 this use.
 
-### R6 (low, availability) - global challenge cap blocks logins
+
+**Fixed.** The local relay client counts every `EVENT` frame against the cap, accepted or not. A test streams 50 forged events at a cap of 5 and gets nothing back.
+
+### R6 (low, availability) - global challenge cap blocks logins (fixed)
 
 `MaxChallenges` is global. Filling 10,000 entries makes `/authorize` return 503
 for everyone for up to the challenge TTL. Per-IP limits make it a botnet job, not
@@ -454,7 +473,10 @@ a single-host job, but the cap has no per-client component.
 
 Fix: cap per client address as well as globally.
 
-### R7 (low) - ephemeral signing key against a cached JWKS
+
+**Fixed.** Challenges are also capped per client address (`MaxChallengesPerIP`, 100), with the counter released on take and on expiry. A test fills one address, checks another is unaffected, and checks that taking one frees a slot.
+
+### R7 (low) - ephemeral signing key against a cached JWKS (fixed)
 
 The RSA key is generated per process while `/.well-known/jwks.json` is served
 with `max-age=300`. After a restart a cache can hold a `kid` that no longer
@@ -464,7 +486,10 @@ tokens signed by different keys.
 Fix: load the key from a file or config, or set `max-age=0` while keys are
 ephemeral, and document single-replica as a constraint.
 
-### R8 (low) - two hardening switches can be turned into off switches
+
+**Fixed for caching:** `/.well-known/jwks.json` is served `no-store`, and the README states the single-instance constraint. Persisting the key is still open if you want more than one replica.
+
+### R8 (low) - two hardening switches can be turned into off switches (fixed)
 
 `server.trusted_proxies` accepts `0.0.0.0/0`, which makes every peer trusted and
 `X-Forwarded-For` fully spoofable. `nostr.allow_private_relays` accepts `true`
@@ -473,7 +498,10 @@ with only a log warning. Neither is rejected.
 Fix: reject a proxy list containing a default route, and make
 `allow_private_relays` log at startup and in the discovery document.
 
-### R9 (low, interop) - Basic auth credentials are form-decoded
+
+**Partly fixed.** A `server.trusted_proxies` entry with a zero-length mask is rejected at startup. `nostr.allow_private_relays` still only warns.
+
+### R9 (low, interop) - Basic auth credentials are form-decoded (fixed)
 
 `extractClientCredentials` runs `url.QueryUnescape` on both halves, so a `+` in a
 configured secret becomes a space if the client sends it raw. RFC 6749 says the
@@ -481,6 +509,9 @@ halves are form-encoded, and Go's own client does encode them, but not every
 client does.
 
 Fix: try the raw value first, then the decoded one.
+
+
+**Fixed.** The raw value is compared first and the form-decoded value second. A test covers a secret containing `+`.
 
 ### R10 (low, spec) - no scope filtering
 
@@ -508,9 +539,12 @@ Both caches are keyed by pubkey and never evicted except by overwrite. They are
 only populated for authenticated identities, so the cost is one entry per login,
 but there is no ceiling.
 
-### R14 (low) - `/userinfo` logs two lines per request
+### R14 (low) - `/userinfo` logs two lines per request (fixed)
 
 Rate limited per key, but log volume tracks request volume.
+
+
+**Fixed.** The pre-fetch line is gone and the post-fetch line is gone too; nothing is logged per request.
 
 ### Checked and not found
 

@@ -79,7 +79,7 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "client is not configured with a secret")
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(client.ClientSecret), []byte(clientSecret)) != 1 {
+	if !secretMatches(client.ClientSecret, clientSecret) {
 		writeTokenError(w, http.StatusUnauthorized, "invalid_client", "invalid client_secret")
 		return
 	}
@@ -152,6 +152,20 @@ func writeTokenError(w http.ResponseWriter, status int, code, desc string) {
 	json.NewEncoder(w).Encode(TokenResponse{Error: code, ErrorDesc: desc})
 }
 
+// secretMatches compares the configured secret with the presented one. RFC 6749
+// says Basic credentials are form-encoded, but not every client encodes them, and
+// a raw space would decode to "+" the wrong way round, so both forms are tried.
+func secretMatches(configured, presented string) bool {
+	if subtle.ConstantTimeCompare([]byte(configured), []byte(presented)) == 1 {
+		return true
+	}
+	dec, err := url.QueryUnescape(presented)
+	if err != nil || dec == presented {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(configured), []byte(dec)) == 1
+}
+
 func extractClientCredentials(r *http.Request) (clientID, clientSecret string) {
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Basic ") {
@@ -160,11 +174,6 @@ func extractClientCredentials(r *http.Request) (clientID, clientSecret string) {
 			// RFC 6749 section 2.3.1: both halves are form-encoded.
 			parts := strings.SplitN(string(decoded), ":", 2)
 			if len(parts) == 2 {
-				id, errID := url.QueryUnescape(parts[0])
-				sec, errSec := url.QueryUnescape(parts[1])
-				if errID == nil && errSec == nil {
-					return id, sec
-				}
 				return parts[0], parts[1]
 			}
 		}

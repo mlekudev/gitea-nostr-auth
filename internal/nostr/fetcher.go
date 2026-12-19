@@ -1,10 +1,8 @@
 package nostr
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net"
 	"net/url"
@@ -16,7 +14,7 @@ import (
 	"git.smesh.lol/orly/pkg/nostr/encoders/hex"
 	"git.smesh.lol/orly/pkg/nostr/encoders/kind"
 	"git.smesh.lol/orly/pkg/nostr/encoders/tag"
-	"git.smesh.lol/orly/pkg/nostr/ws"
+	"git.smesh.lol/orly/pkg/nostr/utils/normalize"
 
 	"github.com/mlekudev/gitea-nostr-auth/internal/config"
 )
@@ -39,6 +37,7 @@ type Fetcher struct {
 	fallbackRelays []string
 	allowPrivate   bool
 	maxUserRelays  int
+	allowedHosts   []string
 
 	relayCache    map[string]*relayListCacheEntry
 	profileCache  map[string]*profileCacheEntry
@@ -72,7 +71,7 @@ type profileCall struct {
 // NewFetcher creates a Fetcher. Fallback relay addresses are validated before
 // the server starts; per-connection address checks happen at dial time.
 func NewFetcher(
-	fallbackRelays []string, allowPrivate bool, maxUserRelays int,
+	fallbackRelays []string, allowPrivate bool, maxUserRelays int, allowedHosts []string,
 ) (*Fetcher, error) {
 	for _, r := range fallbackRelays {
 		if err := config.ValidateRelayURL(r, allowPrivate); err != nil {
@@ -86,6 +85,7 @@ func NewFetcher(
 		fallbackRelays: fallbackRelays,
 		allowPrivate:   allowPrivate,
 		maxUserRelays:  maxUserRelays,
+		allowedHosts:   allowedHosts,
 		relayCache:     make(map[string]*relayListCacheEntry),
 		profileCache:   make(map[string]*profileCacheEntry),
 		relayFlight:    make(map[string]*relayCall),
@@ -162,7 +162,7 @@ func (f *Fetcher) doFetchRelayList(
 		return nil
 	}
 
-	events := f.queryRelays(ctx, f.fallbackRelays, ff, author)
+	events := f.queryRelays(ctx, f.fallbackRelays, ff, author, 10002)
 	if len(events) == 0 {
 		return nil
 	}
@@ -273,6 +273,13 @@ func (f *Fetcher) relayURLsFor(ctx context.Context, pubkey string) []string {
 			)
 			continue
 		}
+		if !f.relayHostAllowed(r.URL) {
+			log.Printf(
+				"ignoring relay %q from %s: host is not in allowed_relay_hosts",
+				truncateURL(r.URL), pubkey,
+			)
+			continue
+		}
 		relayURLs = append(relayURLs, r.URL)
 		seen[r.URL] = true
 	}
@@ -301,7 +308,7 @@ func (f *Fetcher) doFetchProfile(
 		return nil
 	}
 
-	events := f.queryRelays(ctx, relayURLs, ff, author)
+	events := f.queryRelays(ctx, relayURLs, ff, author, 0)
 	if len(events) == 0 {
 		return nil
 	}
@@ -362,9 +369,9 @@ func (f *Fetcher) doFetchProfile(
 	return profile
 }
 
-// queryRelays queries multiple relays and collects events
+// queryRelays queries multiple relays and collects events.
 func (f *Fetcher) queryRelays(
-	ctx context.Context, relayURLs []string, ff *filter.F, author []byte,
+	ctx context.Context, relayURLs []string, ff *filter.F, author []byte, expectedKind uint16,
 ) []*event.E {
 	var (
 		events   []*event.E
@@ -377,11 +384,6 @@ func (f *Fetcher) queryRelays(
 		go func(relayURL string) {
 			defer wg.Done()
 
-			if err := f.checkRelayAddress(ctx, relayURL); err != nil {
-				log.Printf("refusing relay %q: %v", truncateURL(relayURL), err)
-				return
-			}
-
 			select {
 			case f.sem <- struct{}{}:
 				defer func() { <-f.sem }()
@@ -389,52 +391,17 @@ func (f *Fetcher) queryRelays(
 				return
 			}
 
-			relay, err := ws.RelayConnect(ctx, relayURL)
+			evs, err := queryRelay(
+				ctx, relayURL, ff, author, expectedKind, maxEventsPerQuery,
+				f.allowPrivate, f.allowedHosts,
+			)
 			if err != nil {
-				// Silently skip failed relays
+				log.Printf("relay %q: %v", truncateURL(relayURL), err)
 				return
 			}
-			defer relay.Close()
-
-			sub, err := relay.Subscribe(ctx, filter.NewS(ff))
-			if err != nil {
-				return
-			}
-			defer sub.Unsub()
-
-			count := 0
-			for {
-				select {
-				case ev, ok := <-sub.Events:
-					if !ok {
-						return
-					}
-					// The relay client's Verify checks the signature against the
-					// supplied ID but does not require the ID to be the hash of
-					// the event fields, so a relay can attach a stale valid ID
-					// and signature to arbitrary content. Reject those.
-					if !bytes.Equal(ev.ID, ev.GetIDBytes()) {
-						continue
-					}
-					// The filter is applied by the relay, not trusted: enforce the
-					// author here as well.
-					if !bytes.Equal(ev.Pubkey, author) {
-						continue
-					}
-					eventsMu.Lock()
-					events = append(events, ev)
-					n := len(events)
-					eventsMu.Unlock()
-					count++
-					if count >= maxEventsPerQuery || n >= maxEventsPerQuery*4 {
-						return
-					}
-				case <-sub.EndOfStoredEvents:
-					return
-				case <-ctx.Done():
-					return
-				}
-			}
+			eventsMu.Lock()
+			events = append(events, evs...)
+			eventsMu.Unlock()
 		}(raw)
 	}
 
@@ -452,32 +419,13 @@ func (f *Fetcher) queryRelays(
 	return events
 }
 
-// checkRelayAddress resolves the relay host and refuses non-public addresses
-// unless private relays were explicitly enabled.
-func (f *Fetcher) checkRelayAddress(ctx context.Context, raw string) error {
-	u, err := url.Parse(raw)
+// relayHostAllowed applies the configured host allowlist to a relay URL.
+func (f *Fetcher) relayHostAllowed(raw string) bool {
+	u, err := url.Parse(string(normalize.URL(raw)))
 	if err != nil {
-		return err
+		return false
 	}
-	if f.allowPrivate {
-		return nil
-	}
-	host := u.Hostname()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return fmt.Errorf("resolve: %w", err)
-	}
-	if len(ips) == 0 {
-		return fmt.Errorf("no addresses for %s", host)
-	}
-	for _, ip := range ips {
-		if !IsPublicIP(ip.IP) {
-			return fmt.Errorf(
-				"%s resolves to non-public address %s", host, ip.IP,
-			)
-		}
-	}
-	return nil
+	return config.HostAllowed(u.Hostname(), f.allowedHosts)
 }
 
 // IsPublicIP reports whether an address is globally routable.

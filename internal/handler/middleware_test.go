@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -84,5 +85,20 @@ func TestNoStore(t *testing.T) {
 	noStore(rec)
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("Cache-Control = %q", rec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestLimiterBoundsItsOwnMap(t *testing.T) {
+	l := newLimiter(10, time.Minute)
+	for i := 0; i < maxLimiterKeys+1000; i++ {
+		if !l.allow(fmt.Sprintf("203.0.113.%d", i)) {
+			t.Fatalf("request %d refused under a ten per key limit", i)
+		}
+	}
+	l.mu.Lock()
+	n := len(l.hits)
+	l.mu.Unlock()
+	if n > maxLimiterKeys {
+		t.Fatalf("limiter map holds %d keys, cap is %d", n, maxLimiterKeys)
 	}
 }

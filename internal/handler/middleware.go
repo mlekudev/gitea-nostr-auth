@@ -79,6 +79,8 @@ func noStore(w http.ResponseWriter) {
 
 // limiter is a fixed-window per-key counter. It is deliberately small: it exists
 // to bound work per client, not to be a precise traffic shaper.
+const maxLimiterKeys = 50000
+
 type limiter struct {
 	limit  int
 	window time.Duration
@@ -103,6 +105,9 @@ func (l *limiter) allow(key string) bool {
 	now := time.Now()
 	h, ok := l.hits[key]
 	if !ok || now.After(h.reset) {
+		if len(l.hits) >= maxLimiterKeys {
+			l.sweep(now)
+		}
 		l.hits[key] = &hit{n: 1, reset: now.Add(l.window)}
 		return true
 	}
@@ -111,6 +116,24 @@ func (l *limiter) allow(key string) bool {
 	}
 	h.n++
 	return true
+}
+
+// sweep drops expired entries, and if the map is still full after that, drops
+// entries arbitrarily until it is at ninety percent. Per-key correctness is
+// worth less than not letting the limiter become the memory exhaustion it
+// exists to prevent.
+func (l *limiter) sweep(now time.Time) {
+	for k, h := range l.hits {
+		if now.After(h.reset) {
+			delete(l.hits, k)
+		}
+	}
+	for k := range l.hits {
+		if len(l.hits) < maxLimiterKeys*9/10 {
+			return
+		}
+		delete(l.hits, k)
+	}
 }
 
 func (l *limiter) janitor() {

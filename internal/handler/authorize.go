@@ -299,6 +299,7 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	challenge, err := h.store.CreateChallenge(oauth2.ChallengeRequest{
+		ClientIP:            h.clientIP(r),
 		ClientID:            clientID,
 		State:               state,
 		RedirectURI:         redirectURI,

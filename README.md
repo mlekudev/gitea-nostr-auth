@@ -155,14 +155,24 @@ Default relays used for initial queries (configurable):
 - Client credentials are only accepted over the token endpoint; no CORS is
   served, because the flow is server to server plus a same-origin login page
 - Relay URLs must be `wss://` and resolve to public addresses; loopback, private
-  and link-local targets are refused unless `nostr.allow_private_relays` is on
+  and link-local targets are refused unless `nostr.allow_private_relays` is on.
+  The host is resolved once and the dial is pinned to the address that was
+  checked, so a DNS server cannot answer differently to the check and the dial.
+  `nostr.allowed_relay_hosts` narrows this further to an explicit host list
+  (exact hosts or `*.example.com`); startup fails if a fallback relay is outside
+  it
 - Request bodies are capped, the HTTP server has read/write/idle timeouts, and
   each endpoint has a per-IP rate limit
 - Responses carry a strict CSP, `frame-ancestors 'none'`, nosniff, no-referrer
   and `Cache-Control: no-store`
 - `X-Forwarded-For` is honoured only from `server.trusted_proxies`
+- Rate limits are per client address, so behind a reverse proxy
+  `server.trusted_proxies` must contain the proxy or every client shares one
+  bucket and one client can exhaust it for everyone
 - HTTPS required in production; startup fails if `base_url` is plaintext
-  outside localhost
+  outside localhost. A loopback `base_url` with no `host` binds 127.0.0.1
+- The id_token signing key is generated per process: run one instance, and do
+  not cache `/.well-known/jwks.json` across a restart (it is served `no-store`)
 
 ## Tests
 
