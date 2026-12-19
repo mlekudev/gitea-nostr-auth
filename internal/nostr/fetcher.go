@@ -30,6 +30,9 @@ const (
 	maxEventsPerQuery = 32
 	// maxConcurrentQueries bounds outbound relay connections across all requests.
 	maxConcurrentQueries = 16
+	// MaxCachedProfiles and MaxCachedRelayLists bound the caches.
+	MaxCachedProfiles   = 50000
+	MaxCachedRelayLists = 50000
 )
 
 // Fetcher handles fetching relay lists and profiles from Nostr relays
@@ -248,12 +251,61 @@ func (f *Fetcher) FetchProfile(
 	relayURLs := f.relayURLsFor(ctx, pubkey)
 	call.profile = f.doFetchProfile(ctx, pubkey, relayURLs)
 
-	f.mu.Lock()
-	f.profileCache[pubkey] = &profileCacheEntry{
-		Profile: call.profile, FetchedAt: time.Now(),
-	}
-	f.mu.Unlock()
+	f.storeProfile(pubkey, call.profile)
 	return call.profile
+}
+
+// storeProfile caches a profile, bounding the map. A flood of logins must not be
+// able to grow the cache without limit.
+func (f *Fetcher) storeProfile(pubkey string, p *ProfileMetadata) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.profileCache) >= MaxCachedProfiles {
+		f.pruneProfilesLocked(time.Now())
+	}
+	f.profileCache[pubkey] = &profileCacheEntry{Profile: p, FetchedAt: time.Now()}
+}
+
+func (f *Fetcher) pruneProfilesLocked(now time.Time) {
+	for k, e := range f.profileCache {
+		ttl := CacheTTL
+		if e.Profile == nil {
+			ttl = MissTTL
+		}
+		if now.Sub(e.FetchedAt) > ttl {
+			delete(f.profileCache, k)
+		}
+	}
+	for k := range f.profileCache {
+		if len(f.profileCache) < MaxCachedProfiles*9/10 {
+			return
+		}
+		delete(f.profileCache, k)
+	}
+}
+
+// storeRelayList caches a relay list, bounding the map the same way.
+func (f *Fetcher) storeRelayList(pubkey string, relays []Nip65Relay) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.relayCache) >= MaxCachedRelayLists {
+		f.pruneRelayListsLocked(time.Now())
+	}
+	f.relayCache[pubkey] = &relayListCacheEntry{Relays: relays, FetchedAt: time.Now()}
+}
+
+func (f *Fetcher) pruneRelayListsLocked(now time.Time) {
+	for k, e := range f.relayCache {
+		if now.Sub(e.FetchedAt) > CacheTTL {
+			delete(f.relayCache, k)
+		}
+	}
+	for k := range f.relayCache {
+		if len(f.relayCache) < MaxCachedRelayLists*9/10 {
+			return
+		}
+		delete(f.relayCache, k)
+	}
 }
 
 func (f *Fetcher) relayURLsFor(ctx context.Context, pubkey string) []string {
@@ -480,6 +532,7 @@ func (f *Fetcher) GetCachedProfile(pubkey string) *ProfileMetadata {
 		if time.Since(entry.FetchedAt) < ttl {
 			return entry.Profile
 		}
+		delete(f.profileCache, pubkey)
 	}
 	return nil
 }
@@ -493,6 +546,7 @@ func (f *Fetcher) GetCachedRelayList(pubkey string) []Nip65Relay {
 		if time.Since(entry.FetchedAt) < CacheTTL {
 			return entry.Relays
 		}
+		delete(f.relayCache, pubkey)
 	}
 	return nil
 }

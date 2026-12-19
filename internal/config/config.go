@@ -46,6 +46,9 @@ func (s ServerConfig) Address() string {
 
 type OAuth2Config struct {
 	Clients []ClientConfig `yaml:"clients"`
+	// SigningKey is the PEM encoded RSA private key used to sign id_tokens.
+	// There is no generated default: the operator supplies the key.
+	SigningKey string `yaml:"signing_key"`
 }
 
 type ClientConfig struct {
@@ -120,6 +123,10 @@ func FromEnv() (*Config, error) {
 	clientID := os.Getenv("OAUTH2_CLIENT_ID")
 	clientSecret := os.Getenv("OAUTH2_CLIENT_SECRET")
 	redirectURIs := os.Getenv("OAUTH2_REDIRECT_URIS")
+	cfg.OAuth2.SigningKey = os.Getenv("OAUTH2_SIGNING_KEY")
+	if cfg.OAuth2.SigningKey == "" {
+		missing = append(missing, "OAUTH2_SIGNING_KEY")
+	}
 	if clientID == "" {
 		missing = append(missing, "OAUTH2_CLIENT_ID")
 	}
@@ -247,6 +254,11 @@ func (c *Config) Validate() error {
 	// silently listen on every interface in that case.
 	if c.Server.Host == "" && isLoopbackHost(base.Hostname()) {
 		c.Server.Host = "127.0.0.1"
+	}
+	if c.OAuth2.SigningKey == "" {
+		return fmt.Errorf(
+			"oauth2.signing_key is required; generate one with: openssl genrsa 2048",
+		)
 	}
 	if len(c.OAuth2.Clients) == 0 {
 		return fmt.Errorf("oauth2.clients is empty")

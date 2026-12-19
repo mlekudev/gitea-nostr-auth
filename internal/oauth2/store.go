@@ -21,7 +21,7 @@ const (
 	// AuthCodeTTL is how long a code can be redeemed.
 	AuthCodeTTL = 10 * time.Minute
 	// AccessTokenTTL is how long an access token is valid.
-	AccessTokenTTL = 24 * time.Hour
+	AccessTokenTTL = time.Hour
 )
 
 // ErrCapacity is returned when a store map is full.

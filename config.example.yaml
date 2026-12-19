@@ -22,6 +22,16 @@ server:
   #   - "::1/128"
 
 oauth2:
+  # Required: PEM encoded RSA private key used to sign id_tokens. There is no
+  # generated default; the server refuses to start without it.
+  #   signing_key: |
+  #     -----BEGIN RSA PRIVATE KEY-----
+  #     ...
+  #     -----END RSA PRIVATE KEY-----
+  # Generate: openssl genrsa 2048
+  # In a container, pass the same PEM in OAUTH2_SIGNING_KEY instead.
+  signing_key: ""
+
   clients:
     # Gitea client configuration
     - client_id: "gitea"

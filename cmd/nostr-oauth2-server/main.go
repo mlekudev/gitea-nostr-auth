@@ -72,7 +72,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid relay configuration: %v", err)
 	}
-	signer, err := oauth2.NewSigner()
+	signer, err := oauth2.NewSigner(cfg.OAuth2.SigningKey)
 	if err != nil {
 		log.Fatalf("failed to create id_token signer: %v", err)
 	}

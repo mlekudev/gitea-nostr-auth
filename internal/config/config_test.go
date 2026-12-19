@@ -8,12 +8,15 @@ import (
 	"time"
 )
 
-const testSecret = "0123456789abcdef0123456789abcdef"
+const (
+	testSecret     = "0123456789abcdef0123456789abcdef"
+	testSigningKey = "-----BEGIN RSA PRIVATE KEY----- (set in tests)"
+)
 
 func baseConfig() *Config {
 	return &Config{
 		Server: ServerConfig{Port: 8080, BaseURL: "https://auth.example.com"},
-		OAuth2: OAuth2Config{Clients: []ClientConfig{{
+		OAuth2: OAuth2Config{SigningKey: testSigningKey, Clients: []ClientConfig{{
 			ClientID:     "gitea",
 			ClientSecret: testSecret,
 			RedirectURIs: []string{"https://gitea.example.com/user/oauth2/nostr/callback"},
@@ -81,6 +84,7 @@ func TestValidateRejects(t *testing.T) {
 		{"base url plaintext", func(c *Config) { c.Server.BaseURL = "http://auth.example.com" }, "must use https"},
 		{"base url with path", func(c *Config) { c.Server.BaseURL = "https://auth.example.com/auth" }, "must not carry a path"},
 		{"no clients", func(c *Config) { c.OAuth2.Clients = nil }, "oauth2.clients is empty"},
+		{"no signing key", func(c *Config) { c.OAuth2.SigningKey = "" }, "signing_key is required"},
 		{"client id empty", func(c *Config) { c.OAuth2.Clients[0].ClientID = "" }, "client_id is empty"},
 		{"duplicate client id", func(c *Config) { c.OAuth2.Clients = append(c.OAuth2.Clients, c.OAuth2.Clients[0]) }, "duplicated"},
 		{"secret short", func(c *Config) { c.OAuth2.Clients[0].ClientSecret = "short" }, "client_secret"},
@@ -175,14 +179,14 @@ nostr:
 }
 
 func TestFromEnvRequiresEverything(t *testing.T) {
-	for _, k := range []string{"PORT", "BASE_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_REDIRECT_URIS"} {
+	for _, k := range []string{"PORT", "BASE_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_REDIRECT_URIS", "OAUTH2_SIGNING_KEY"} {
 		t.Setenv(k, "")
 	}
 	_, err := FromEnv()
 	if err == nil {
 		t.Fatal("empty environment accepted")
 	}
-	for _, k := range []string{"PORT", "BASE_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_REDIRECT_URIS"} {
+	for _, k := range []string{"PORT", "BASE_URL", "OAUTH2_CLIENT_ID", "OAUTH2_CLIENT_SECRET", "OAUTH2_REDIRECT_URIS", "OAUTH2_SIGNING_KEY"} {
 		if !strings.Contains(err.Error(), k) {
 			t.Errorf("error %q does not name %s", err, k)
 		}
@@ -236,6 +240,7 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("OAUTH2_CLIENT_ID", "gitea")
 	t.Setenv("OAUTH2_CLIENT_SECRET", testSecret)
 	t.Setenv("OAUTH2_REDIRECT_URIS", "https://gitea.example.com/cb")
+	t.Setenv("OAUTH2_SIGNING_KEY", testSigningKey)
 	t.Setenv("NOSTR_CHALLENGE_TTL", "")
 	t.Setenv("NOSTR_FALLBACK_RELAYS", "")
 	t.Setenv("NOSTR_ALLOW_PRIVATE_RELAYS", "")

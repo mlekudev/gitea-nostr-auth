@@ -2,16 +2,20 @@ package handler
 
 import (
 	"crypto"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,7 +39,7 @@ func newTestHandler(t *testing.T) *Handler {
 	t.Helper()
 	cfg := &config.Config{
 		Server: config.ServerConfig{Port: 8080, BaseURL: testIssuer},
-		OAuth2: config.OAuth2Config{Clients: []config.ClientConfig{{
+		OAuth2: config.OAuth2Config{SigningKey: signingKeyPEM(), Clients: []config.ClientConfig{{
 			ClientID:     testClientID,
 			ClientSecret: testSecret,
 			RedirectURIs: []string{testRedirect},
@@ -52,7 +56,7 @@ func newTestHandler(t *testing.T) *Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := oauth2.NewSigner()
+	signer, err := oauth2.NewSigner(signingKeyPEM())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,3 +480,14 @@ func TestSecretMatchesRawAndEncoded(t *testing.T) {
 		t.Fatal("wrong secret accepted")
 	}
 }
+
+var signingKeyPEM = sync.OnceValue(func() string {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	}))
+})

@@ -5,27 +5,67 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"time"
 )
 
+// MinSigningKeyBits is the smallest RSA key the signer accepts.
+const MinSigningKeyBits = 2048
+
 // Signer issues RS256 id_tokens and publishes the matching JWKS. The key is
-// generated at startup: tokens do not outlive the process, which is already true
-// of every access token and code in this server, but it also means a restart
-// invalidates id_tokens at relying parties that cache them.
+// supplied by the operator, not generated: a key that changes on restart
+// invalidates every id_token still in flight, and a key that appears on first
+// run is a key nobody chose.
 type Signer struct {
 	key *rsa.PrivateKey
 	kid string
 }
 
-// NewSigner generates a fresh RSA-2048 signing key.
-func NewSigner() (*Signer, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, fmt.Errorf("generate signing key: %w", err)
+// NewSigner parses a PEM encoded RSA private key, PKCS#1 or PKCS#8.
+func NewSigner(keyPEM string) (*Signer, error) {
+	if keyPEM == "" {
+		return nil, fmt.Errorf(
+			"no signing key: set oauth2.signing_key or OAUTH2_SIGNING_KEY; " +
+				"generate one with: openssl genrsa 2048",
+		)
+	}
+	block, _ := pem.Decode([]byte(keyPEM))
+	if block == nil {
+		return nil, fmt.Errorf("signing key is not PEM encoded")
+	}
+	var key *rsa.PrivateKey
+	switch block.Type {
+	case "RSA PRIVATE KEY":
+		k, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse PKCS#1 signing key: %w", err)
+		}
+		key = k
+	case "PRIVATE KEY":
+		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse PKCS#8 signing key: %w", err)
+		}
+		rk, ok := k.(*rsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("signing key is not RSA")
+		}
+		key = rk
+	default:
+		return nil, fmt.Errorf("unsupported signing key type %q", block.Type)
+	}
+	if key.N.BitLen() < MinSigningKeyBits {
+		return nil, fmt.Errorf(
+			"signing key is %d bits, minimum is %d", key.N.BitLen(), MinSigningKeyBits,
+		)
+	}
+	if err := key.Validate(); err != nil {
+		return nil, fmt.Errorf("signing key is invalid: %w", err)
 	}
 	sum := sha256.Sum256(key.N.Bytes())
 	kid := base64.RawURLEncoding.EncodeToString(sum[:8])

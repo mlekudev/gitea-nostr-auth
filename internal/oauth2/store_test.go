@@ -131,3 +131,18 @@ func TestChallengePerIPCap(t *testing.T) {
 		t.Fatalf("slot not released: %v", err)
 	}
 }
+
+func TestAccessTokenLifetime(t *testing.T) {
+	s := NewMemoryStore()
+	tok, err := s.CreateAccessToken("pubkey", "gitea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := tok.ExpiresAt.Sub(tok.CreatedAt)
+	if d != AccessTokenTTL {
+		t.Fatalf("lifetime = %s, want %s", d, AccessTokenTTL)
+	}
+	if d > 2*time.Hour {
+		t.Fatalf("access tokens live %s, which is longer than the documented ceiling", d)
+	}
+}

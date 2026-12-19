@@ -373,6 +373,7 @@ go1.26.12 and were exercised end to end against a running server.
   would make those mistakes silent.
 
 
+
 ## Second pass (2026-12-19)
 
 Scope: 2631 lines of non-test Go, read in full after the `git.smesh.lol/orly`
@@ -389,9 +390,11 @@ client secret. I could not find a path from an unauthenticated request to a
 credential for a pubkey the attacker does not control.
 
 What is left is availability, one SSRF bypass, and configuration footguns.
-R1-R9 and R14 are fixed in the round that follows this section, R2 with a
-replacement relay client and an optional host allowlist; R10-R13 remain as
-documented limits. The suite is 63 test functions.
+Everything except R8, R10 and R12 has been addressed: R2 with a replacement
+relay client and an optional host allowlist, R7 with an operator-supplied key,
+R11 by shortening the token lifetime, R13 with cache bounds. R1 is documented
+rather than enforced, R10 is a decision, R12 belongs to Gitea. The suite is 65
+test functions.
 
 ### R1 (high, availability) - per-IP limits collapse to one bucket behind a proxy (fixed)
 
@@ -408,7 +411,11 @@ key the limiter on `X-Forwarded-For` only when the peer is trusted (which is wha
 happens) and document that the setting is mandatory behind a proxy.
 
 
-**Fixed.** The server warns at startup when `server.trusted_proxies` is empty, and the README and example config now state that the proxy address must be listed. The warning is all the code can do: it cannot tell a proxy from a direct client.
+**Documented, not enforced.** IP-keyed limits are a flooding control, not a
+security boundary, and code cannot tell a proxy from a direct client, so this
+stays a deployment requirement rather than a startup check.
+
+The server warns at startup when `server.trusted_proxies` is empty, and the README and example config now state that the proxy address must be listed. The warning is all the code can do: it cannot tell a proxy from a direct client.
 
 ### R2 (medium-high) - DNS rebinding defeats the relay address check (fixed)
 
@@ -487,7 +494,11 @@ Fix: load the key from a file or config, or set `max-age=0` while keys are
 ephemeral, and document single-replica as a constraint.
 
 
-**Fixed for caching:** `/.well-known/jwks.json` is served `no-store`, and the README states the single-instance constraint. Persisting the key is still open if you want more than one replica.
+**Fixed.** The signing key is no longer generated. It is a PEM supplied as
+`oauth2.signing_key` or `OAUTH2_SIGNING_KEY`, and the server refuses to start
+without a usable RSA key of at least 2048 bits. Restarts therefore keep their
+`kid`, and two instances can share a key. `/.well-known/jwks.json` stays
+`no-store`.
 
 ### R8 (low) - two hardening switches can be turned into off switches (fixed)
 
@@ -513,17 +524,24 @@ Fix: try the raw value first, then the decoded one.
 
 **Fixed.** The raw value is compared first and the form-decoded value second. A test covers a secret containing `+`.
 
-### R10 (low, spec) - no scope filtering
+### R10 (low, spec) - no scope filtering (decision, not fixed)
 
 Scopes are accepted and ignored; `/userinfo` returns `email`, `picture`,
 `website` and `profile` regardless of what was requested. The configured client
 is trusted, so this is a deviation rather than an exposure.
 
+**Decision:** leave it. The claims are public relay data or a non-routable
+`@nostr.invalid` placeholder, and filtering them would only withhold data from
+the one client that is allowed to ask. Documented in the README instead.
+
 ### R11 (design) - bearer tokens have no revocation
 
-Access tokens live 24 hours, in memory, with no revocation endpoint and no
+Access tokens lived 24 hours, in memory, with no revocation endpoint and no
 refresh. A restart invalidates everything; a leaked token is valid until expiry.
-This is a design limit, not a defect, and it should be stated in the README.
+
+**Reduced, not revoked.** The lifetime is now one hour. A revocation endpoint
+was considered and rejected: Gitea has no hook to call one, and the token only
+reaches `/userinfo`, which returns public profile data. Documented in the README.
 
 ### R12 (low, cross-service) - profile URLs are handed to Gitea
 
@@ -533,11 +551,17 @@ internal address. This belongs to Gitea's egress policy; the provider cannot tel
 an internal host from a public one without resolving it, and resolving every
 avatar URL would be its own SSRF.
 
+**Left to Gitea:** disable federated avatars or apply an egress policy there.
+
 ### R13 (low, availability) - unbounded profile and relay caches
 
-Both caches are keyed by pubkey and never evicted except by overwrite. They are
+Both caches were keyed by pubkey and never evicted except by overwrite. They are
 only populated for authenticated identities, so the cost is one entry per login,
-but there is no ceiling.
+but there was no ceiling.
+
+**Fixed.** Both are capped at 50,000 entries; expired entries are deleted on
+insert and on read, and a full map drops to ninety percent before inserting.
+Tests fill past the cap in both directions.
 
 ### R14 (low) - `/userinfo` logs two lines per request (fixed)
 

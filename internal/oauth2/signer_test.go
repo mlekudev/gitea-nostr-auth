@@ -2,18 +2,52 @@ package oauth2
 
 import (
 	"crypto"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"math/big"
 	"strings"
 	"testing"
 	"time"
 )
 
+func testKeyPEM(t *testing.T, bits int) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	}))
+}
+
+func TestNewSignerRejectsBadKeys(t *testing.T) {
+	if _, err := NewSigner(""); err == nil {
+		t.Fatal("empty key accepted")
+	}
+	if _, err := NewSigner("not pem"); err == nil {
+		t.Fatal("non-PEM key accepted")
+	}
+	if _, err := NewSigner(testKeyPEM(t, 1024)); err == nil {
+		t.Fatal("1024 bit key accepted")
+	}
+	key, err := NewSigner(testKeyPEM(t, 2048))
+	if err != nil {
+		t.Fatalf("2048 bit key rejected: %v", err)
+	}
+	if key.PublicJWKS().Keys[0].Kty != "RSA" {
+		t.Fatal("JWKS is not RSA")
+	}
+}
+
 func TestIDTokenIsSignedAndVerifiable(t *testing.T) {
-	s, err := NewSigner()
+	s, err := NewSigner(testKeyPEM(t, 2048))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,11 +130,11 @@ func TestIDTokenIsSignedAndVerifiable(t *testing.T) {
 }
 
 func TestSignersDoNotShareKeys(t *testing.T) {
-	a, err := NewSigner()
+	a, err := NewSigner(testKeyPEM(t, 2048))
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := NewSigner()
+	b, err := NewSigner(testKeyPEM(t, 2048))
 	if err != nil {
 		t.Fatal(err)
 	}
