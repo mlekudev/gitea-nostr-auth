@@ -57,6 +57,11 @@ OAUTH2_REDIRECT_URIS=https://gitea.example.com/user/oauth2/nostr/callback \
 ./nostr-oauth2-server
 ```
 
+Environment mode is used only when the `-config` file does not exist, and all
+four of `BASE_URL`, `OAUTH2_CLIENT_ID`, `OAUTH2_CLIENT_SECRET` and
+`OAUTH2_REDIRECT_URIS` are required. Any missing or malformed variable is fatal
+at startup; nothing falls back to a default.
+
 ### 4. Configure Gitea
 
 Add the OAuth2 authentication source:

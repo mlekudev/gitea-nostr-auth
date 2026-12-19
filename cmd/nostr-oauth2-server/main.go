@@ -22,14 +22,23 @@ func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	flag.Parse()
 
-	cfg, err := config.Load(*configPath)
+	var (
+		cfg    *config.Config
+		source string
+		err    error
+	)
+	cfg, err = config.Load(*configPath)
 	if err != nil {
 		// Try environment variables if config file not found
-		if os.IsNotExist(err) {
-			cfg = config.FromEnv()
-		} else {
+		if !os.IsNotExist(err) {
 			log.Fatalf("failed to load config: %v", err)
 		}
+		if cfg, err = config.FromEnv(); err != nil {
+			log.Fatalf("failed to load config from environment: %v", err)
+		}
+		source = "environment"
+	} else {
+		source = *configPath
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -75,7 +84,7 @@ func main() {
 		_ = srv.Shutdown(ctx)
 	}()
 
-	log.Printf("Starting nostr-oauth2-server on %s", srv.Addr)
+	log.Printf("Starting nostr-oauth2-server on %s (config from %s)", srv.Addr, source)
 	log.Printf("Base URL: %s", cfg.Server.BaseURL)
 	log.Printf("Fallback relays: %s", strings.Join(cfg.Nostr.FallbackRelays, ", "))
 	if cfg.Nostr.AllowPrivateRelays {

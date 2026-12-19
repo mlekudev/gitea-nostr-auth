@@ -85,17 +85,31 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-func FromEnv() *Config {
+// FromEnv builds a configuration from environment variables. A variable that is
+// set but malformed is an error. A required variable that is not set is an
+// error: falling back to a default here would hide a deployment that was never
+// given the credentials it needs.
+func FromEnv() (*Config, error) {
 	cfg := &Config{}
+	var missing []string
 
 	// Server config
+	if baseURL := os.Getenv("BASE_URL"); baseURL != "" {
+		cfg.Server.BaseURL = baseURL
+	} else {
+		missing = append(missing, "BASE_URL")
+	}
 	if port := os.Getenv("PORT"); port != "" {
-		if p, err := strconv.Atoi(port); err == nil {
-			cfg.Server.Port = p
+		p, err := strconv.Atoi(port)
+		if err != nil {
+			return nil, fmt.Errorf("PORT %q is not a number: %w", port, err)
 		}
+		if p < 1 || p > 65535 {
+			return nil, fmt.Errorf("PORT %d is out of range 1-65535", p)
+		}
+		cfg.Server.Port = p
 	}
 	cfg.Server.Host = os.Getenv("HOST")
-	cfg.Server.BaseURL = os.Getenv("BASE_URL")
 	if proxies := os.Getenv("TRUSTED_PROXIES"); proxies != "" {
 		cfg.Server.TrustedProxies = splitTrim(proxies)
 	}
@@ -104,8 +118,16 @@ func FromEnv() *Config {
 	clientID := os.Getenv("OAUTH2_CLIENT_ID")
 	clientSecret := os.Getenv("OAUTH2_CLIENT_SECRET")
 	redirectURIs := os.Getenv("OAUTH2_REDIRECT_URIS")
-
-	if clientID != "" {
+	if clientID == "" {
+		missing = append(missing, "OAUTH2_CLIENT_ID")
+	}
+	if clientSecret == "" {
+		missing = append(missing, "OAUTH2_CLIENT_SECRET")
+	}
+	if redirectURIs == "" {
+		missing = append(missing, "OAUTH2_REDIRECT_URIS")
+	}
+	if clientID != "" && clientSecret != "" && redirectURIs != "" {
 		cfg.OAuth2.Clients = []ClientConfig{{
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
@@ -115,22 +137,36 @@ func FromEnv() *Config {
 
 	// Nostr config
 	if ttl := os.Getenv("NOSTR_CHALLENGE_TTL"); ttl != "" {
-		if d, err := time.ParseDuration(ttl); err == nil {
-			cfg.Nostr.ChallengeTTL = d
+		d, err := time.ParseDuration(ttl)
+		if err != nil {
+			return nil, fmt.Errorf("NOSTR_CHALLENGE_TTL %q is not a duration: %w", ttl, err)
 		}
+		cfg.Nostr.ChallengeTTL = d
 	}
 	if relays := os.Getenv("NOSTR_FALLBACK_RELAYS"); relays != "" {
 		cfg.Nostr.FallbackRelays = splitTrim(relays)
 	}
-	cfg.Nostr.AllowPrivateRelays = os.Getenv("NOSTR_ALLOW_PRIVATE_RELAYS") == "true"
-	if n := os.Getenv("NOSTR_MAX_USER_RELAYS"); n != "" {
-		if v, err := strconv.Atoi(n); err == nil {
-			cfg.Nostr.MaxUserRelays = v
+	if raw := os.Getenv("NOSTR_ALLOW_PRIVATE_RELAYS"); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, fmt.Errorf("NOSTR_ALLOW_PRIVATE_RELAYS %q is not a boolean: %w", raw, err)
 		}
+		cfg.Nostr.AllowPrivateRelays = b
+	}
+	if n := os.Getenv("NOSTR_MAX_USER_RELAYS"); n != "" {
+		v, err := strconv.Atoi(n)
+		if err != nil {
+			return nil, fmt.Errorf("NOSTR_MAX_USER_RELAYS %q is not a number: %w", n, err)
+		}
+		cfg.Nostr.MaxUserRelays = v
+	}
+
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("environment is missing required variables: %s", strings.Join(missing, ", "))
 	}
 
 	cfg.setDefaults()
-	return cfg
+	return cfg, nil
 }
 
 func splitTrim(s string) []string {
