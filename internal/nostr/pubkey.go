@@ -5,8 +5,8 @@ import (
 	"strings"
 	"unicode"
 
-	"next.orly.dev/pkg/nostr/encoders/bech32encoding"
-	"next.orly.dev/pkg/nostr/encoders/hex"
+	"git.smesh.lol/orly/pkg/nostr/encoders/bech32encoding"
+	"git.smesh.lol/orly/pkg/nostr/encoders/hex"
 )
 
 // PubkeyToNpub converts a hex public key to bech32 npub format
@@ -69,12 +69,14 @@ func GeneratePlaceholderEmail(hexPubkey string) string {
 
 // SanitizeText strips control characters and truncates to max runes.
 func SanitizeText(s string, max int) string {
-	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, s)
+	s = strings.Map(
+		func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, s,
+	)
 	s = strings.TrimSpace(s)
 	if len([]rune(s)) > max {
 		s = string([]rune(s)[:max])

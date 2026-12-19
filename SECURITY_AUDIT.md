@@ -322,7 +322,7 @@ go1.26.12 and were exercised end to end against a running server.
 | C7 | PKCE S256 is validated at `/authorize` (challenge format, mandatory method) and enforced at `/token` with a constant-time comparison. The OIDC `nonce` is stored and echoed into the id_token. Token request parameters in the query string are rejected. |
 | C8 | `http.Server` with ReadHeader 5s, Read 15s, Write 30s, Idle 60s, 32 KiB headers. Bodies capped at 64 KiB (`/verify`) and 16 KiB (`/token`) with 413. Per-IP fixed-window limits on every endpoint. Challenge, code and token maps are capped. |
 | C9 | Singleflight per pubkey for profiles and relay lists, a 16-slot semaphore over relay queries, a 5 minute negative cache and a 24 hour positive cache. |
-| C10 | `go 1.26.12` in go.mod and `golang:1.26.12-alpine` in the Dockerfile, chi v5.5.0, `go-chi/cors` removed. `govulncheck` reports no vulnerabilities at all. |
+| C10 | `go 1.26.12` in go.mod and `golang:1.26.12-alpine` in the Dockerfile, chi v5.5.0, `go-chi/cors` removed, `git.smesh.lol/orly` v0.66.9 (whose `Verify` checks the ID first). `govulncheck` reports no vulnerabilities at all. |
 | C11 | `TakeChallenge` and `TakeAuthCode` delete and return under one lock; the split lookup/delete is gone. |
 | C12 | CSP (frame-ancestors none, no external sources), X-Frame-Options DENY, nosniff, no-referrer, Permissions-Policy, HSTS when the issuer is https, and `no-store` on `/authorize`, `/verify`, `/token`, `/userinfo`. External links carry `rel="noopener noreferrer"`. |
 | C13 | RealIP middleware removed. Client address is `RemoteAddr`, or the rightmost untrusted `X-Forwarded-For` entry when the peer is in `server.trusted_proxies`. The request log records method, path, status and duration, never the query string. |
@@ -331,6 +331,11 @@ go1.26.12 and were exercised end to end against a running server.
 ### Verification
 
 - `go vet ./...`, `go build ./...`, `go mod verify`: clean on go1.26.12.
+- `go test ./...` (and `-race`) covers the regressions: config validation and
+  FromEnv fail closed, the rewritten-event attack is rejected, PKCE is enforced,
+  challenges and codes are single use, non-public relay addresses are classified,
+  id_tokens verify against the JWKS, headers are set, XFF trust is bounded and
+  the rate limiter resets.
 - `govulncheck ./...`: `No vulnerabilities found` (was 38 reachable, then 2 uncalled
   chi advisories at 5.3.0; 5.5.0 clears both).
 - Live harness against a running build, all checks passing:

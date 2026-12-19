@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"time"
 
-	"next.orly.dev/pkg/nostr/encoders/event"
-	"next.orly.dev/pkg/nostr/encoders/hex"
+	"git.smesh.lol/orly/pkg/nostr/encoders/event"
+	"git.smesh.lol/orly/pkg/nostr/encoders/hex"
 )
 
 type VerifyResponse struct {
@@ -130,10 +130,12 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 	}
 	redirectURL.RawQuery = q.Encode()
 
-	json.NewEncoder(w).Encode(VerifyResponse{
-		Success:     true,
-		RedirectURL: redirectURL.String(),
-	})
+	json.NewEncoder(w).Encode(
+		VerifyResponse{
+			Success:     true,
+			RedirectURL: redirectURL.String(),
+		},
+	)
 }
 
 func writeVerifyError(w http.ResponseWriter, msg string) {

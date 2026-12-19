@@ -32,9 +32,8 @@ nostr:
   # How long a login challenge is valid (10s to 5m)
   challenge_ttl: 60s
   # Fallback relays for fetching relay lists and profiles.
-  # Leave empty to use: relay.nostr.band, nostr.wine, nos.lol, relay.primal.net, purplepag.es
+  # Leave empty to use: nostr.wine, nos.lol, relay.primal.net, purplepag.es
   fallback_relays:
-    - "wss://relay.nostr.band/"
     - "wss://nostr.wine/"
     - "wss://nos.lol/"
     - "wss://relay.primal.net/"

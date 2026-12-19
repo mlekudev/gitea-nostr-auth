@@ -58,8 +58,9 @@ OAUTH2_REDIRECT_URIS=https://gitea.example.com/user/oauth2/nostr/callback \
 ```
 
 Environment mode is used only when the `-config` file does not exist, and all
-four of `BASE_URL`, `OAUTH2_CLIENT_ID`, `OAUTH2_CLIENT_SECRET` and
-`OAUTH2_REDIRECT_URIS` are required. Any missing or malformed variable is fatal
+five of `PORT`, `BASE_URL`, `OAUTH2_CLIENT_ID`, `OAUTH2_CLIENT_SECRET` and
+`OAUTH2_REDIRECT_URIS` are required. `port` and `base_url` have no defaults in
+file mode either; the server refuses to start without both. Any missing or malformed variable is fatal
 at startup; nothing falls back to a default.
 
 ### 4. Configure Gitea
@@ -124,7 +125,6 @@ never asserted as an email address.
 ### Fallback Relays
 
 Default relays used for initial queries (configurable):
-- `wss://relay.nostr.band/`
 - `wss://nostr.wine/`
 - `wss://nos.lol/`
 - `wss://relay.primal.net/`
@@ -163,6 +163,19 @@ Default relays used for initial queries (configurable):
 - `X-Forwarded-For` is honoured only from `server.trusted_proxies`
 - HTTPS required in production; startup fails if `base_url` is plaintext
   outside localhost
+
+## Tests
+
+```bash
+go test ./...
+```
+
+The suite pins the security behaviour: configuration validation and the
+environment loader fail closed, an event whose ID does not match its fields is
+rejected, PKCE is enforced, challenges and codes are single use, relay hosts are
+classified as public or not, id_tokens verify against the published JWKS, the
+security headers are present, X-Forwarded-For is only honoured from trusted
+proxies, and the rate-limit window resets.
 
 ## License
 

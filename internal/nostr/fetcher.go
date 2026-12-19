@@ -11,12 +11,12 @@ import (
 	"sync"
 	"time"
 
-	"next.orly.dev/pkg/nostr/encoders/event"
-	"next.orly.dev/pkg/nostr/encoders/filter"
-	"next.orly.dev/pkg/nostr/encoders/hex"
-	"next.orly.dev/pkg/nostr/encoders/kind"
-	"next.orly.dev/pkg/nostr/encoders/tag"
-	"next.orly.dev/pkg/nostr/ws"
+	"git.smesh.lol/orly/pkg/nostr/encoders/event"
+	"git.smesh.lol/orly/pkg/nostr/encoders/filter"
+	"git.smesh.lol/orly/pkg/nostr/encoders/hex"
+	"git.smesh.lol/orly/pkg/nostr/encoders/kind"
+	"git.smesh.lol/orly/pkg/nostr/encoders/tag"
+	"git.smesh.lol/orly/pkg/nostr/ws"
 
 	"github.com/mlekudev/gitea-nostr-auth/internal/config"
 )
@@ -71,7 +71,9 @@ type profileCall struct {
 
 // NewFetcher creates a Fetcher. Fallback relay addresses are validated before
 // the server starts; per-connection address checks happen at dial time.
-func NewFetcher(fallbackRelays []string, allowPrivate bool, maxUserRelays int) (*Fetcher, error) {
+func NewFetcher(
+	fallbackRelays []string, allowPrivate bool, maxUserRelays int,
+) (*Fetcher, error) {
 	for _, r := range fallbackRelays {
 		if err := config.ValidateRelayURL(r, allowPrivate); err != nil {
 			return nil, err
@@ -107,7 +109,9 @@ func newPubkeyFilter(k int, pubkey string, limit uint) *filter.F {
 }
 
 // FetchRelayList fetches a user's NIP-65 relay list (kind 10002)
-func (f *Fetcher) FetchRelayList(ctx context.Context, pubkey string) []Nip65Relay {
+func (f *Fetcher) FetchRelayList(
+	ctx context.Context, pubkey string,
+) []Nip65Relay {
 	f.mu.Lock()
 	if entry, ok := f.relayCache[pubkey]; ok && time.Since(entry.FetchedAt) < CacheTTL {
 		f.mu.Unlock()
@@ -136,12 +140,16 @@ func (f *Fetcher) FetchRelayList(ctx context.Context, pubkey string) []Nip65Rela
 	call.relays = f.doFetchRelayList(ctx, pubkey)
 
 	f.mu.Lock()
-	f.relayCache[pubkey] = &relayListCacheEntry{Relays: call.relays, FetchedAt: time.Now()}
+	f.relayCache[pubkey] = &relayListCacheEntry{
+		Relays: call.relays, FetchedAt: time.Now(),
+	}
 	f.mu.Unlock()
 	return call.relays
 }
 
-func (f *Fetcher) doFetchRelayList(ctx context.Context, pubkey string) []Nip65Relay {
+func (f *Fetcher) doFetchRelayList(
+	ctx context.Context, pubkey string,
+) []Nip65Relay {
 	ctx, cancel := context.WithTimeout(ctx, FetchTimeout)
 	defer cancel()
 
@@ -203,7 +211,9 @@ func (f *Fetcher) doFetchRelayList(ctx context.Context, pubkey string) []Nip65Re
 // FetchProfile fetches a user's profile metadata (kind 0) using the user's
 // NIP-65 read relays plus the configured fallbacks. Concurrent calls for the same
 // pubkey share one fetch.
-func (f *Fetcher) FetchProfile(ctx context.Context, pubkey string) *ProfileMetadata {
+func (f *Fetcher) FetchProfile(
+	ctx context.Context, pubkey string,
+) *ProfileMetadata {
 	f.mu.Lock()
 	if entry, ok := f.profileCache[pubkey]; ok {
 		ttl := CacheTTL
@@ -239,7 +249,9 @@ func (f *Fetcher) FetchProfile(ctx context.Context, pubkey string) *ProfileMetad
 	call.profile = f.doFetchProfile(ctx, pubkey, relayURLs)
 
 	f.mu.Lock()
-	f.profileCache[pubkey] = &profileCacheEntry{Profile: call.profile, FetchedAt: time.Now()}
+	f.profileCache[pubkey] = &profileCacheEntry{
+		Profile: call.profile, FetchedAt: time.Now(),
+	}
 	f.mu.Unlock()
 	return call.profile
 }
@@ -255,7 +267,10 @@ func (f *Fetcher) relayURLsFor(ctx context.Context, pubkey string) []string {
 			continue
 		}
 		if err := config.ValidateRelayURL(r.URL, f.allowPrivate); err != nil {
-			log.Printf("ignoring relay %q from %s: %v", truncateURL(r.URL), pubkey, err)
+			log.Printf(
+				"ignoring relay %q from %s: %v", truncateURL(r.URL), pubkey,
+				err,
+			)
 			continue
 		}
 		relayURLs = append(relayURLs, r.URL)
@@ -271,7 +286,9 @@ func (f *Fetcher) relayURLsFor(ctx context.Context, pubkey string) []string {
 	return relayURLs
 }
 
-func (f *Fetcher) doFetchProfile(ctx context.Context, pubkey string, relayURLs []string) *ProfileMetadata {
+func (f *Fetcher) doFetchProfile(
+	ctx context.Context, pubkey string, relayURLs []string,
+) *ProfileMetadata {
 	ctx, cancel := context.WithTimeout(ctx, FetchTimeout)
 	defer cancel()
 
@@ -303,7 +320,9 @@ func (f *Fetcher) doFetchProfile(ctx context.Context, pubkey string, relayURLs [
 	// Parse profile content
 	var content map[string]interface{}
 	if err := json.Unmarshal(latest.Content, &content); err != nil {
-		log.Printf("failed to parse profile content for %s: %v", truncate(pubkey), err)
+		log.Printf(
+			"failed to parse profile content for %s: %v", truncate(pubkey), err,
+		)
 		return nil
 	}
 
@@ -344,7 +363,9 @@ func (f *Fetcher) doFetchProfile(ctx context.Context, pubkey string, relayURLs [
 }
 
 // queryRelays queries multiple relays and collects events
-func (f *Fetcher) queryRelays(ctx context.Context, relayURLs []string, ff *filter.F, author []byte) []*event.E {
+func (f *Fetcher) queryRelays(
+	ctx context.Context, relayURLs []string, ff *filter.F, author []byte,
+) []*event.E {
 	var (
 		events   []*event.E
 		eventsMu sync.Mutex
@@ -451,7 +472,9 @@ func (f *Fetcher) checkRelayAddress(ctx context.Context, raw string) error {
 	}
 	for _, ip := range ips {
 		if !IsPublicIP(ip.IP) {
-			return fmt.Errorf("%s resolves to non-public address %s", host, ip.IP)
+			return fmt.Errorf(
+				"%s resolves to non-public address %s", host, ip.IP,
+			)
 		}
 	}
 	return nil

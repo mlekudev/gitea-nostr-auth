@@ -41,11 +41,7 @@ func (s ServerConfig) Address() string {
 	if host == "" {
 		host = "0.0.0.0"
 	}
-	port := s.Port
-	if port == 0 {
-		port = 8080
-	}
-	return fmt.Sprintf("%s:%d", host, port)
+	return fmt.Sprintf("%s:%d", host, s.Port)
 }
 
 type OAuth2Config struct {
@@ -108,6 +104,8 @@ func FromEnv() (*Config, error) {
 			return nil, fmt.Errorf("PORT %d is out of range 1-65535", p)
 		}
 		cfg.Server.Port = p
+	} else {
+		missing = append(missing, "PORT")
 	}
 	cfg.Server.Host = os.Getenv("HOST")
 	if proxies := os.Getenv("TRUSTED_PROXIES"); proxies != "" {
@@ -127,19 +125,27 @@ func FromEnv() (*Config, error) {
 	if redirectURIs == "" {
 		missing = append(missing, "OAUTH2_REDIRECT_URIS")
 	}
-	if clientID != "" && clientSecret != "" && redirectURIs != "" {
-		cfg.OAuth2.Clients = []ClientConfig{{
+	if len(missing) > 0 {
+		return nil, fmt.Errorf(
+			"environment is missing required variables: %s",
+			strings.Join(missing, ", "),
+		)
+	}
+	cfg.OAuth2.Clients = []ClientConfig{
+		{
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
 			RedirectURIs: splitTrim(redirectURIs),
-		}}
+		},
 	}
 
 	// Nostr config
 	if ttl := os.Getenv("NOSTR_CHALLENGE_TTL"); ttl != "" {
 		d, err := time.ParseDuration(ttl)
 		if err != nil {
-			return nil, fmt.Errorf("NOSTR_CHALLENGE_TTL %q is not a duration: %w", ttl, err)
+			return nil, fmt.Errorf(
+				"NOSTR_CHALLENGE_TTL %q is not a duration: %w", ttl, err,
+			)
 		}
 		cfg.Nostr.ChallengeTTL = d
 	}
@@ -149,20 +155,20 @@ func FromEnv() (*Config, error) {
 	if raw := os.Getenv("NOSTR_ALLOW_PRIVATE_RELAYS"); raw != "" {
 		b, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("NOSTR_ALLOW_PRIVATE_RELAYS %q is not a boolean: %w", raw, err)
+			return nil, fmt.Errorf(
+				"NOSTR_ALLOW_PRIVATE_RELAYS %q is not a boolean: %w", raw, err,
+			)
 		}
 		cfg.Nostr.AllowPrivateRelays = b
 	}
 	if n := os.Getenv("NOSTR_MAX_USER_RELAYS"); n != "" {
 		v, err := strconv.Atoi(n)
 		if err != nil {
-			return nil, fmt.Errorf("NOSTR_MAX_USER_RELAYS %q is not a number: %w", n, err)
+			return nil, fmt.Errorf(
+				"NOSTR_MAX_USER_RELAYS %q is not a number: %w", n, err,
+			)
 		}
 		cfg.Nostr.MaxUserRelays = v
-	}
-
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("environment is missing required variables: %s", strings.Join(missing, ", "))
 	}
 
 	cfg.setDefaults()
@@ -181,20 +187,15 @@ func splitTrim(s string) []string {
 
 // DefaultFallbackRelays are well-known relays that aggregate profile data
 var DefaultFallbackRelays = []string{
-	"wss://relay.nostr.band/",
 	"wss://nostr.wine/",
 	"wss://nos.lol/",
 	"wss://relay.primal.net/",
 	"wss://purplepag.es/",
 }
 
+// setDefaults fills the fields that are genuinely optional. Port and BaseURL are
+// not: Validate rejects a configuration that does not set both.
 func (c *Config) setDefaults() {
-	if c.Server.Port == 0 {
-		c.Server.Port = 8080
-	}
-	if c.Server.BaseURL == "" {
-		c.Server.BaseURL = fmt.Sprintf("http://localhost:%d", c.Server.Port)
-	}
 	if c.Nostr.ChallengeTTL == 0 {
 		c.Nostr.ChallengeTTL = DefaultChallengeTTL
 	}
@@ -210,9 +211,11 @@ func (c *Config) setDefaults() {
 // unusable. It is checked once at startup so that no request can arrive against
 // an empty secret, a plaintext issuer or an unknown field.
 func (c *Config) Validate() error {
-	explicitBaseURL := c.Server.BaseURL != ""
 	c.setDefaults()
-	if !explicitBaseURL {
+	if c.Server.Port < 1 || c.Server.Port > 65535 {
+		return fmt.Errorf("server.port must be between 1 and 65535, got %d", c.Server.Port)
+	}
+	if c.Server.BaseURL == "" {
 		return fmt.Errorf("server.base_url is required")
 	}
 
@@ -221,13 +224,20 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("server.base_url is not a URL: %w", err)
 	}
 	if base.Host == "" {
-		return fmt.Errorf("server.base_url must be absolute, got %q", c.Server.BaseURL)
+		return fmt.Errorf(
+			"server.base_url must be absolute, got %q", c.Server.BaseURL,
+		)
 	}
 	if base.Scheme != "https" && !isLoopbackHost(base.Hostname()) {
-		return fmt.Errorf("server.base_url must use https outside localhost, got %q", c.Server.BaseURL)
+		return fmt.Errorf(
+			"server.base_url must use https outside localhost, got %q",
+			c.Server.BaseURL,
+		)
 	}
 	if base.Path != "" && base.Path != "/" {
-		return fmt.Errorf("server.base_url must not carry a path, got %q", c.Server.BaseURL)
+		return fmt.Errorf(
+			"server.base_url must not carry a path, got %q", c.Server.BaseURL,
+		)
 	}
 	if len(c.OAuth2.Clients) == 0 {
 		return fmt.Errorf("oauth2.clients is empty")
@@ -238,13 +248,16 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("oauth2.clients[%d].client_id is empty", i)
 		}
 		if seen[cl.ClientID] {
-			return fmt.Errorf("oauth2.clients[%d].client_id %q is duplicated", i, cl.ClientID)
+			return fmt.Errorf(
+				"oauth2.clients[%d].client_id %q is duplicated", i, cl.ClientID,
+			)
 		}
 		seen[cl.ClientID] = true
 		if len(cl.ClientSecret) < MinClientSecretLen {
 			return fmt.Errorf(
 				"oauth2.clients[%d].client_secret is empty or shorter than %d bytes; "+
-					"generate one with: openssl rand -hex 32", i, MinClientSecretLen,
+					"generate one with: openssl rand -hex 32", i,
+				MinClientSecretLen,
 			)
 		}
 		if len(cl.RedirectURIs) == 0 {
@@ -253,18 +266,27 @@ func (c *Config) Validate() error {
 		for _, ru := range cl.RedirectURIs {
 			u, err := url.Parse(ru)
 			if err != nil {
-				return fmt.Errorf("oauth2.clients[%d].redirect_uris: %w", i, err)
+				return fmt.Errorf(
+					"oauth2.clients[%d].redirect_uris: %w", i, err,
+				)
 			}
 			if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
-				return fmt.Errorf("oauth2.clients[%d] redirect_uri %q must be https", i, ru)
+				return fmt.Errorf(
+					"oauth2.clients[%d] redirect_uri %q must be https", i, ru,
+				)
 			}
 			if u.Host == "" || u.Fragment != "" {
-				return fmt.Errorf("oauth2.clients[%d] redirect_uri %q is malformed", i, ru)
+				return fmt.Errorf(
+					"oauth2.clients[%d] redirect_uri %q is malformed", i, ru,
+				)
 			}
 		}
 	}
 	if c.Nostr.ChallengeTTL < 10*time.Second || c.Nostr.ChallengeTTL > 5*time.Minute {
-		return fmt.Errorf("nostr.challenge_ttl must be between 10s and 5m, got %s", c.Nostr.ChallengeTTL)
+		return fmt.Errorf(
+			"nostr.challenge_ttl must be between 10s and 5m, got %s",
+			c.Nostr.ChallengeTTL,
+		)
 	}
 	if len(c.Nostr.FallbackRelays) == 0 {
 		return fmt.Errorf("nostr.fallback_relays is empty")
@@ -289,7 +311,9 @@ func (c *Config) TrustedProxyNets() ([]*net.IPNet, error) {
 	for _, s := range c.Server.TrustedProxies {
 		_, n, err := net.ParseCIDR(s)
 		if err != nil {
-			return nil, fmt.Errorf("server.trusted_proxies: %q is not a CIDR", s)
+			return nil, fmt.Errorf(
+				"server.trusted_proxies: %q is not a CIDR", s,
+			)
 		}
 		out = append(out, n)
 	}
@@ -320,7 +344,9 @@ func ValidateRelayURL(raw string, allowPrivate bool) error {
 	case "wss":
 	case "ws":
 		if !allowPrivate {
-			return fmt.Errorf("relay %q: ws is only allowed with allow_private_relays", raw)
+			return fmt.Errorf(
+				"relay %q: ws is only allowed with allow_private_relays", raw,
+			)
 		}
 	default:
 		return fmt.Errorf("relay %q: scheme must be wss or ws", raw)
