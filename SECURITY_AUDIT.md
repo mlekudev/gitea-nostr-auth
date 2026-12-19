@@ -375,6 +375,7 @@ go1.26.12 and were exercised end to end against a running server.
 
 
 
+
 ## Second pass (2026-12-19)
 
 Scope: 2631 lines of non-test Go, read in full after the `git.smesh.lol/orly`
@@ -471,7 +472,7 @@ Fix: count every received event toward the cap, and set a lower read limit for
 this use.
 
 
-**Fixed.** orly's client now takes `ws.WithEventBudget(n)` (branch `ws-dialer`):
+**Fixed.** orly's client now takes `ws.WithEventBudget(n)` (v0.66.11):
 it closes the connection once n `EVENT` frames have arrived, accepted or not, so
 the work a relay can force is bounded by frames rather than by the read timeout.
 The auth server passes the per-relay cap. The budget's own test is upstream.
